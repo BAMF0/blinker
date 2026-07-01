@@ -46,6 +46,7 @@ def _root(
 def _resolve_sources(
     package: str | None,
     upstream_repo: str | None,
+    fetch_workers: int = 4,
 ) -> list["BugSource"]:
     """Build source adapters enabled for this run based on provided scope."""
     from blinker.sources.base import BugSource
@@ -64,7 +65,12 @@ def _resolve_sources(
         )
 
     if upstream_repo:
-        sources.append(GitHubSource(token=settings.github_token))
+        sources.append(
+            GitHubSource(
+                token=settings.github_token,
+                fetch_workers=fetch_workers,
+            )
+        )
 
     return sources
 
@@ -93,6 +99,13 @@ def _last_successful_fetch(
     return run.started_at if run else None
 
 
+def _dt_aware(value: datetime) -> datetime:
+    """Return timezone-aware datetime, treating naive values as UTC."""
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value
+
+
 @app.command(rich_help_panel="Workflow")
 def fetch(
     package: Annotated[
@@ -118,6 +131,14 @@ def fetch(
         int | None,
         typer.Option("--limit", "-n", help="Maximum number of bugs to fetch per source"),
     ] = None,
+    fetch_workers: Annotated[
+        int,
+        typer.Option("--fetch-workers", help="Concurrent GitHub page fetches"),
+    ] = 4,
+    upsert_batch_size: Annotated[
+        int,
+        typer.Option("--upsert-batch-size", help="Bugs per SQLite transaction"),
+    ] = 100,
 ) -> None:
     """Fetch bugs from configured sources and persist to SQLite.
 
@@ -136,7 +157,7 @@ def fetch(
 
     init_db()
     since_dt = datetime.fromisoformat(since) if since else None
-    sources = _resolve_sources(package, upstream_repo)
+    sources = _resolve_sources(package, upstream_repo, fetch_workers=fetch_workers)
     if not sources:
         console.print("[yellow]No sources configured for the given scope.[/yellow]")
         raise typer.Exit(code=2)
@@ -149,6 +170,7 @@ def fetch(
             since=since_dt,
             full=full,
             limit=limit,
+            upsert_batch_size=upsert_batch_size,
         )
 
 
@@ -159,10 +181,13 @@ def _run_source(
     since: datetime | None,
     full: bool = False,
     limit: int | None = None,
+    upsert_batch_size: int = 100,
 ) -> None:
-    from blinker.db import session_scope
+    session_scope = _import_session_scope()
+    from blinker.models.bug import Bug
     from blinker.models.fetch_run import FetchRun
     from blinker.sources.normalize import upsert_bug
+    from sqlmodel import select
 
     source_name = source.source.value
     run = FetchRun(
@@ -190,24 +215,58 @@ def _run_source(
                 f"  [{source_name}] incremental since {effective_since.isoformat()}"
             )
 
-    fetched = created = updated = changed = 0
+    fetched = created = updated = changed = skipped_unchanged = 0
     try:
         from itertools import islice
 
         from blinker.ui import make_progress
         from rich.progress import SpinnerColumn, TextColumn
 
-        def _process_raw(raw: "RawBug") -> None:
-            nonlocal fetched, created, updated, changed
-            fetched += 1
+        # Pre-load existing GitHub bugs so we can skip unchanged ones quickly.
+        known_bugs: dict[str, Bug] = {}
+        if source_name == "github" and upstream_repo:
             with session_scope() as session:
-                _, was_created, was_changed = upsert_bug(session, raw)
-                if was_created:
-                    created += 1
-                else:
-                    updated += 1
-                if was_changed:
-                    changed += 1
+                rows = list(
+                    session.exec(
+                        select(Bug).where(
+                            Bug.source == "github",
+                            Bug.upstream_repo == upstream_repo,
+                        )
+                    )
+                )
+                for b in rows:
+                    session.refresh(b)
+                    session.expunge(b)
+                    known_bugs[b.source_id] = b
+
+        def _is_unchanged(raw: "RawBug") -> bool:
+            """Return True if the upstream bug has not changed since we last saw it."""
+            existing = known_bugs.get(raw.source_id)
+            if existing is None or existing.content_hash is None:
+                return False
+            if raw.updated_at is None or existing.updated_at is None:
+                return False
+            return _dt_aware(raw.updated_at) == _dt_aware(existing.updated_at)
+
+        def _process_batch(raws: list["RawBug"]) -> None:
+            nonlocal fetched, created, updated, changed
+            if not raws:
+                return
+            with session_scope() as session:
+                for raw in raws:
+                    fetched += 1
+                    _, was_created, was_changed = upsert_bug(session, raw)
+                    if was_created:
+                        created += 1
+                    else:
+                        updated += 1
+                    if was_changed:
+                        changed += 1
+
+        def _drain_batch(batch: list["RawBug"]) -> None:
+            if batch:
+                _process_batch(batch)
+                batch.clear()
 
         with make_progress(
             SpinnerColumn(),
@@ -226,34 +285,30 @@ def _run_source(
                 f"[{source_name}] Fetching open issues",
                 total=limit,
             )
+            batch: list["RawBug"] = []
             for raw in raw_iter:
-                _process_raw(raw)
+                if _is_unchanged(raw):
+                    skipped_unchanged += 1
+                    continue
+                batch.append(raw)
+                if len(batch) >= upsert_batch_size:
+                    _drain_batch(batch)
                 progress.update(
                     open_task,
                     advance=1,
                     description=(
                         f"[{source_name}] {fetched} fetched "
-                        f"({created} new, {updated} updated, {changed} changed)"
+                        f"({created} new, {updated} updated, {changed} changed, "
+                        f"{skipped_unchanged} unchanged)"
                     ),
                 )
+            _drain_batch(batch)
 
             # 2. For GitHub incremental runs, also fetch *closed* issues updated
             # since the last fetch, but only upsert ones we already track. This
             # keeps statuses accurate without pulling the entire closed backlog.
             if source_name == "github" and effective_since is not None and upstream_repo:
-                from blinker.models.bug import Bug
-                from sqlmodel import select
-
-                with session_scope() as session:
-                    known_ids = {
-                        b.source_id
-                        for b in session.exec(
-                            select(Bug).where(
-                                Bug.source == "github",
-                                Bug.upstream_repo == upstream_repo,
-                            )
-                        ).all()
-                    }
+                known_ids = set(known_bugs.keys())
                 if known_ids:
                     log.info(
                         "checking closed GitHub issues for %s (since=%s, %d known ids)",
@@ -265,22 +320,31 @@ def _run_source(
                         f"[{source_name}] Checking closed issues",
                         total=None,
                     )
+                    closed_batch: list["RawBug"] = []
                     for raw in source.fetch(
                         package=package,
                         upstream_repo=upstream_repo,
                         since=effective_since,
                         state="closed",
                     ):
-                        if raw.source_id in known_ids:
-                            _process_raw(raw)
-                            progress.update(
-                                closed_task,
-                                advance=1,
-                                description=(
-                                    f"[{source_name}] {fetched} fetched "
-                                    f"({created} new, {updated} updated, {changed} changed)"
-                                ),
-                            )
+                        if raw.source_id not in known_ids:
+                            continue
+                        if _is_unchanged(raw):
+                            skipped_unchanged += 1
+                            continue
+                        closed_batch.append(raw)
+                        if len(closed_batch) >= upsert_batch_size:
+                            _drain_batch(closed_batch)
+                        progress.update(
+                            closed_task,
+                            advance=1,
+                            description=(
+                                f"[{source_name}] {fetched} fetched "
+                                f"({created} new, {updated} updated, {changed} changed, "
+                                f"{skipped_unchanged} unchanged)"
+                            ),
+                        )
+                    _drain_batch(closed_batch)
     except Exception as exc:
         log.exception("%s fetch failed", source_name)
         with session_scope() as session:
@@ -303,8 +367,15 @@ def _run_source(
 
     console.print(
         f"[green]{source_name}[/green]: fetched={fetched} new={created} "
-        f"updated={updated} changed={changed}"
+        f"updated={updated} changed={changed} unchanged_skipped={skipped_unchanged}"
     )
+
+
+def _import_session_scope():
+    from blinker.db import session_scope
+
+    return session_scope
+
 
 
 @app.command(rich_help_panel="Inspect")
@@ -457,6 +528,14 @@ def dedup_cmd(
         bool,
         typer.Option("--force", help="Ignore cached verdicts and re-verify all pairs"),
     ] = False,
+    llm_workers: Annotated[
+        int,
+        typer.Option("--llm-workers", help="Concurrent LLM verification batches"),
+    ] = 2,
+    qdrant_workers: Annotated[
+        int,
+        typer.Option("--qdrant-workers", help="Concurrent Qdrant retrieve/search calls"),
+    ] = 4,
 ) -> None:
     """Find duplicate candidates via k-NN (Qdrant) ∪ blocking keys.
 
@@ -478,12 +557,13 @@ def dedup_cmd(
         save_verdicts,
         verdict_to_verified_pair,
     )
-    from blinker.dedup.verify_agent import build_batch_agent, verify_batch
+    from blinker.dedup.verify_agent import Verdict, build_batch_agent, verify_batch
     from blinker.embed.factory import get_embedder
     from blinker.embed.qdrant_client import QdrantStore
     from blinker.models.bug import Bug
     from blinker.models.dedup_run import DedupRun
-    from blinker.ui import make_progress
+    from blinker.ui import is_quiet, make_progress
+    from concurrent.futures import ThreadPoolExecutor, wait
     from rich.progress import BarColumn, SpinnerColumn, TaskProgressColumn, TextColumn
     from rich.prompt import Confirm
     from sqlmodel import select
@@ -524,16 +604,23 @@ def dedup_cmd(
             session.flush()
             run_id = run.id
 
-        candidates = generate_candidates(
-            embedder=embedder,
-            store=store,
-            settings=settings,
-            package=package,
-            top_k=top_k,
-            knn_min_score=knn_min_score,
-            cross_source_only=cross_source_only,
-            min_title_similarity=min_title_similarity,
-        )
+        with make_progress(
+            TextColumn("[progress.description]{task.description}"),
+            SpinnerColumn(),
+            transient=True,
+        ) as progress:
+            progress.add_task("Finding candidate pairs", total=None)
+            candidates = generate_candidates(
+                embedder=embedder,
+                store=store,
+                settings=settings,
+                package=package,
+                top_k=top_k,
+                knn_min_score=knn_min_score,
+                cross_source_only=cross_source_only,
+                min_title_similarity=min_title_similarity,
+                qdrant_workers=qdrant_workers,
+            )
 
         if not candidates:
             console.print("[yellow]No candidate pairs found.[/yellow]")
@@ -551,30 +638,31 @@ def dedup_cmd(
                 session.expunge(b)
             bug_by_id: dict[int, Bug] = {b.id: b for b in rows}  # type: ignore[index]
 
-        # Print candidate table (always, for visibility).
-        table = Table(title=f"Candidate pairs ({len(candidates)})")
-        table.add_column("a", justify="right")
-        table.add_column("src")
-        table.add_column("title_a", overflow="fold")
-        table.add_column("b", justify="right")
-        table.add_column("src")
-        table.add_column("title_b", overflow="fold")
-        table.add_column("score", justify="right")
-        table.add_column("via")
-        for p in candidates:
-            ba = bug_by_id.get(p.a)
-            bb = bug_by_id.get(p.b)
-            table.add_row(
-                str(p.a),
-                f"{ba.source.value}#{ba.source_id}" if ba else "?",
-                ba.title if ba else "?",
-                str(p.b),
-                f"{bb.source.value}#{bb.source_id}" if bb else "?",
-                bb.title if bb else "?",
-                f"{p.score:.3f}",
-                p.source,
-            )
-        console.print(table)
+        # Print candidate table (unless --quiet; always show in --dry-run).
+        if not is_quiet() or dry_run:
+            table = Table(title=f"Candidate pairs ({len(candidates)})")
+            table.add_column("a", justify="right")
+            table.add_column("src")
+            table.add_column("title_a", overflow="fold")
+            table.add_column("b", justify="right")
+            table.add_column("src")
+            table.add_column("title_b", overflow="fold")
+            table.add_column("score", justify="right")
+            table.add_column("via")
+            for p in candidates:
+                ba = bug_by_id.get(p.a)
+                bb = bug_by_id.get(p.b)
+                table.add_row(
+                    str(p.a),
+                    f"{ba.source.value}#{ba.source_id}" if ba else "?",
+                    ba.title if ba else "?",
+                    str(p.b),
+                    f"{bb.source.value}#{bb.source_id}" if bb else "?",
+                    bb.title if bb else "?",
+                    f"{p.score:.3f}",
+                    p.source,
+                )
+            console.print(table)
 
         if dry_run:
             _complete_run("completed")
@@ -644,13 +732,26 @@ def dedup_cmd(
         console.print(
             f"\n[bold]Verifying {len(llm_candidates)} pairs via LLM[/bold] "
             f"({auto_accepted} auto-accepted, {auto_rejected} auto-rejected, "
-            f"{reused} reused, batch_size={batch_size})..."
+            f"{reused} reused, batch_size={batch_size}, llm_workers={llm_workers})..."
         )
 
-        # 2. Batch-verify the remaining candidates.
-        agent = build_batch_agent(settings)
+        # 2. Batch-verify the remaining candidates in parallel.
         new_verified_count = 0
         interrupted = False
+        first_interrupt = False
+
+        def _verify_batch(batch: list[tuple[int, int, float]]) -> list[Verdict]:
+            """Worker: build a fresh agent and verify one batch."""
+            local_agent = build_batch_agent(settings)
+            bug_pairs: list[tuple[Bug, Bug]] = [
+                (bug_by_id[a], bug_by_id[b]) for a, b, _ in batch
+            ]
+            return verify_batch(local_agent, bug_pairs)
+
+        batches = [
+            llm_candidates[i : i + batch_size]
+            for i in range(0, len(llm_candidates), batch_size)
+        ]
 
         with make_progress(
             TextColumn("[progress.description]{task.description}"),
@@ -660,65 +761,72 @@ def dedup_cmd(
             transient=True,
         ) as progress:
             task = progress.add_task("Verifying pairs", total=len(llm_candidates))
-            batch_idx = 0
-            while batch_idx < len(llm_candidates) and not interrupted:
-                batch = llm_candidates[batch_idx : batch_idx + batch_size]
-                bug_pairs: list[tuple[Bug, Bug]] = [
-                    (bug_by_id[a], bug_by_id[b]) for a, b, _ in batch
-                ]
 
-                try:
-                    verdicts = verify_batch(agent, bug_pairs)
-                except KeyboardInterrupt:
-                    if _confirm_interrupt():
+            with ThreadPoolExecutor(max_workers=llm_workers) as executor:
+                future_to_batch = {executor.submit(_verify_batch, b): b for b in batches}
+                pending = set(future_to_batch.keys())
+                while pending and not interrupted:
+                    try:
+                        done, pending = wait(pending, return_when="FIRST_COMPLETED")
+                    except KeyboardInterrupt:
+                        if not first_interrupt and not _confirm_interrupt():
+                            first_interrupt = True
+                            continue
                         interrupted = True
+                        for f in pending:
+                            f.cancel()
                         break
-                    continue
-                except Exception as exc:
-                    log.warning("verify_batch failed for batch %d: %s", batch_idx, exc)
-                    skipped += len(batch)
-                    batch_idx += batch_size
-                    progress.update(task, advance=len(batch))
-                    continue
 
-                for (a, b, _score), verdict in zip(batch, verdicts, strict=True):
-                    tag = "DUP" if verdict.duplicate else "no"
-                    console.print(
-                        f"  [#{batch_idx + 1}-{batch_idx + len(batch)}] "
-                        f"#{a}↔#{b} {tag} conf={verdict.confidence:.2f} — {verdict.reason[:80]}"
-                    )
-                    if (
-                        verdict.duplicate
-                        and verdict.confidence >= settings.dedup_confidence_threshold
-                    ):
-                        verified.append(
-                            VerifiedPair(
-                                a=a,
-                                b=b,
-                                confidence=verdict.confidence,
-                                reason=verdict.reason,
+                    for future in done:
+                        batch = future_to_batch[future]
+                        try:
+                            verdicts = future.result()
+                        except Exception as exc:
+                            log.warning("verify_batch failed: %s", exc)
+                            skipped += len(batch)
+                            progress.update(task, advance=len(batch))
+                            continue
+
+                        if not is_quiet():
+                            for (a, b, _score), verdict in zip(batch, verdicts, strict=True):
+                                tag = "DUP" if verdict.duplicate else "no"
+                                console.print(
+                                    f"  #{a}↔#{b} {tag} "
+                                    f"conf={verdict.confidence:.2f} — {verdict.reason[:80]}"
+                                )
+
+                        for (a, b, _score), verdict in zip(batch, verdicts, strict=True):
+                            if (
+                                verdict.duplicate
+                                and verdict.confidence >= settings.dedup_confidence_threshold
+                            ):
+                                verified.append(
+                                    VerifiedPair(
+                                        a=a,
+                                        b=b,
+                                        confidence=verdict.confidence,
+                                        reason=verdict.reason,
+                                    )
+                                )
+
+                        # Persist this batch's verdicts and update the run record
+                        # so an interrupt does not lose progress.
+                        with session_scope() as session:
+                            save_verdicts(
+                                session,
+                                [(a, b) for a, b, _ in batch],
+                                verdicts,
+                                bug_by_id,
                             )
-                        )
+                            new_verified_count += len(batch)
+                            db_run = session.get(DedupRun, run_id)
+                            if db_run is not None:
+                                db_run.candidates_total = len(candidates)
+                                db_run.verified_count = new_verified_count
+                                db_run.reused_count = reused
+                                session.add(db_run)
 
-                # Persist this batch's verdicts and update the run record so an
-                # interrupt does not lose progress.
-                with session_scope() as session:
-                    save_verdicts(
-                        session,
-                        [(a, b) for a, b, _ in batch],
-                        verdicts,
-                        bug_by_id,
-                    )
-                    new_verified_count += len(batch)
-                    db_run = session.get(DedupRun, run_id)
-                    if db_run is not None:
-                        db_run.candidates_total = len(candidates)
-                        db_run.verified_count = new_verified_count
-                        db_run.reused_count = reused
-                        session.add(db_run)
-
-                batch_idx += batch_size
-                progress.update(task, advance=len(batch))
+                        progress.update(task, advance=len(batch))
 
         if interrupted:
             _complete_run("interrupted")

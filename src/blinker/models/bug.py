@@ -49,11 +49,18 @@ class Bug(SQLModel, table=True):
     embedded_at: datetime | None = None
     # Content hash of (title + body) so incremental runs can skip re-embedding.
     content_hash: str | None = Field(default=None, index=True)
-
     # Qdrant point id (uuid). Null until embeddings have been written.
     embedding_id: str | None = None
     # Cluster membership (set by dedup pipeline).
     cluster_id: Optional[int] = Field(default=None, foreign_key="clusters.id", index=True)
+
+    def __hash__(self) -> int:
+        return hash(self.id)
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Bug):
+            return NotImplemented
+        return self.id == other.id
 
     def as_indexable_text(self) -> str:
         """Concatenated text used as the embedding source."""

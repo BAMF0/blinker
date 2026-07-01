@@ -39,13 +39,16 @@ uv run pytest
 - **Cross-source-only is opt-in** (`--cross-source-only`), not the default.
 - Default dedup batch size is **10**.
 - Default `--min-title-similarity` is **0.10**.
-- GitHub fetch defaults to **open** issues only, plus a bounded closed catch-up for already-tracked IDs.
+- Default `--llm-workers` is **2** and `--qdrant-workers` is **4**. Tune down if you hit OpenRouter rate limits; tune up on a fast local Qdrant instance.
+- Default `--fetch-workers` is **4** and `--upsert-batch-size` is **100**. Tune up on a fast connection with plenty of memory, tune down on constrained environments.
+- GitHub fetch is now backed by `httpx` with parallel page fetches; it defaults to **open** issues only, plus a bounded closed catch-up for already-tracked IDs and skips unchanged issues by `updated_at`.
 - `dedup` caches every LLM verdict in the `pair_verdicts` table. Re-runs reuse unchanged pairs and can be interrupted/resumed safely.
 - Use `--force` with `dedup` to ignore cached verdicts and re-verify everything.
 
 ## Architecture pointers
 - `src/blinker/sources/launchpad.py` — uses distribution-level source package (`distro.getSourcePackage`).
-- `src/blinker/sources/github.py` — PyGithub adapter; `get_issues()` cannot receive `since=None`; omit the kwarg when unused.
+- `src/blinker/sources/github.py` — uses direct `httpx` calls and concurrent page fetches (configurable `fetch_workers`); skips pull requests and unchanged issues.
+- `src/blinker/cli.py` — batch upserts GitHub bugs with configurable `--upsert-batch-size`; skips unchanged upstream issues by comparing `updated_at`.
 - `src/blinker/dedup/candidates.py` — combines Qdrant k-NN and blocking keys.
 - `src/blinker/dedup/blocking.py` — does **not** emit a bare `pkg:<package>` key anymore; only signature/prefix/trace keys.
 - `src/blinker/dedup/similarity.py` — lexical title/body Jaccard gate for blocking pairs.

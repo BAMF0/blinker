@@ -25,8 +25,11 @@ _engine = create_engine(
 )
 
 
-def get_engine():
+def get_engine(engine_url: str | None = None):
+    if engine_url:
+        return create_engine(engine_url, echo=False, connect_args={"check_same_thread": False})
     return _engine
+
 
 
 def _migrate_db() -> None:

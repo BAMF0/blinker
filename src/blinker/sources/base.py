@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from datetime import datetime
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from pydantic import BaseModel, Field
 
@@ -30,6 +30,9 @@ class RawBug(BaseModel):
     created_at: datetime | None = None
     updated_at: datetime | None = None
 
+    # Allow arbitrary extra keys so tests don't fail on unknown input metadata.
+    model_config: dict[str, Any] = {"extra": "allow"}  # type: ignore[assignment]
+
 
 @runtime_checkable
 class BugSource(Protocol):
@@ -42,6 +45,7 @@ class BugSource(Protocol):
         package: str | None = None,
         upstream_repo: str | None = None,
         since: datetime | None = None,
+        **kwargs: Any,
     ) -> Iterator[RawBug]:
         """Yield :class:`RawBug` objects for the requested scope.
 

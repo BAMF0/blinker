@@ -126,3 +126,28 @@ def test_dedup_force_ignores_cache(fake_dedup) -> None:
     result = runner.invoke(app, ["dedup", "-p", "foo", "--batch-size", "1", "--force"])
     assert result.exit_code == 0, result.output
     assert verify_batch.call_count == 2
+
+
+def test_dedup_parallel_llm_workers(fake_dedup) -> None:
+    captured, verify_batch = fake_dedup
+
+    result = runner.invoke(
+        app, ["dedup", "-p", "foo", "--batch-size", "1", "--llm-workers", "2"]
+    )
+    assert result.exit_code == 0, result.output
+    assert verify_batch.call_count == 1
+    assert len(captured) == 1
+    assert len(captured[0]) == 1
+
+
+def test_dedup_quiet_suppresses_candidate_table(fake_dedup) -> None:
+    captured, verify_batch = fake_dedup
+
+    result = runner.invoke(app, ["--quiet", "dedup", "-p", "foo", "--batch-size", "1"])
+    assert result.exit_code == 0, result.output
+    # Candidate table should not be printed in quiet mode.
+    assert "Candidate pairs" not in result.output
+    assert "launchpad#1" not in result.output
+    # But the run should still complete and cluster.
+    assert len(captured) == 1
+    assert len(captured[0]) == 1

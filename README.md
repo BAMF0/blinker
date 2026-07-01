@@ -9,7 +9,7 @@ where the most important issues lie.
 ## What it does
 
 1. **Fetch** — pulls bug data from Launchpad (`launchpadlib`) and/or GitHub
-   (`PyGithub`) and stores a normalized copy in SQLite.
+   (`httpx` with parallel page fetches) and stores a normalized copy in SQLite.
 2. **Embed** — turns bug text into dense vectors using either OpenRouter or a
    local ONNX model (`fastembed`), stored in Qdrant.
 3. **Dedup** — combines Qdrant k-NN search with cheap blocking keys to find
@@ -70,8 +70,15 @@ podman run -d --name blinker-qdrant -p 6333:6333 -p 6334:6334 docker.io/qdrant/q
 For an Ubuntu source package with a known upstream GitHub repo:
 
 ```bash
-# 1. Fetch bugs
+# 1. Fetch bugs (incremental by default; fetches open issues, then checks
+#    recently-updated closed issues for already-tracked IDs).
 uv run blinker fetch -p <package> -r owner/repo
+
+# Tune fetch concurrency and batch size if needed:
+#   --fetch-workers 8          concurrent GitHub page fetches (default 4)
+#   --upsert-batch-size 50     bugs per SQLite transaction (default 100)
+uv run blinker fetch -p <package> -r owner/repo --fetch-workers 8 --upsert-batch-size 50
+```
 
 # 2. Embed them (local fallback if no OpenRouter embedding model configured)
 uv run blinker embed -p <package>
@@ -79,13 +86,15 @@ uv run blinker embed -p <package>
 # 3. Find and verify duplicates, then cluster them
 uv run blinker dedup -p <package> --cross-source-only
 
-# You can also control thresholds, batching, and caching:
+# You can also control thresholds, batching, caching, and concurrency:
 #   --cross-source-only        only compare Launchpad ↔ GitHub (much fewer LLM calls)
 #   --min-score 0.70           keep only higher-confidence embedding neighbours
 #   --min-title-similarity 0.1 lexical gate for blocking-only candidates (default 0.10)
 #   --batch-size 20            verify 20 pairs per LLM prompt
+#   --llm-workers 4            concurrent LLM batches (default 2)
+#   --qdrant-workers 8         concurrent Qdrant searches (default 4)
 #   --force                    ignore cached verdicts and re-verify everything
-#   --quiet                    suppress progress bars
+#   --quiet                    suppress progress bars and per-pair output
 uv run blinker dedup -p <package> --cross-source-only --min-score 0.70 --batch-size 20
 
 # Tighten the lexical gate if you are getting too many blocking candidates.
@@ -121,7 +130,8 @@ By default `fetch` is incremental:
 - **GitHub** fetches only **open** issues. On subsequent runs it uses the last
   successful fetch time as `since` for open issues, and also checks recently
   updated **closed** issues for IDs it already tracks so their status is updated
-  without pulling the entire closed backlog.
+  without pulling the entire closed backlog. Unchanged issues are skipped by
+  comparing the upstream `updated_at` to the stored value.
 - **Launchpad** re-fetches the full list but only writes rows whose content hash
   changed.
 

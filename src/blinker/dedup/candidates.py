@@ -7,6 +7,9 @@ lets us tune thresholds / batch the LLM calls independently.
 from __future__ import annotations
 
 import logging
+import threading
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 from sqlmodel import Session, select
@@ -84,6 +87,8 @@ def generate_candidates(
     knn_min_score: float = 0.55,
     cross_source_only: bool = False,
     min_title_similarity: float = 0.10,
+    qdrant_workers: int = 1,
+    progress_callback: Callable[[int], None] | None = None,
 ) -> list[CandidatePair]:
     """Return deduped candidate pairs to be LLM-verified.
 
@@ -100,6 +105,10 @@ def generate_candidates(
             for blocking-only candidate pairs. Lower-scoring blocking pairs are
             discarded before LLM verification. k-NN pairs keep their cosine
             score and are not filtered by this gate.
+        qdrant_workers: Number of threads for concurrent Qdrant retrieve/search
+            calls. Safe for local Qdrant; use 1 if you see rate-limit errors.
+        progress_callback: Optional callable invoked with the number of bugs
+            finished so far during k-NN retrieval.
     """
     k = top_k or settings.dedup_top_k
 
@@ -127,21 +136,42 @@ def generate_candidates(
         if existing is None or score > existing.score:
             pairs[key] = CandidatePair(lo, hi, score, src)
 
-    # --- 1. k-NN via Qdrant ---
-    log.info("k-NN candidate gen: %d bugs, top_k=%d", len(refs), k)
-    for ref in refs:
-        vec: Vector | None = store.retrieve_vector(ref.embedding_id)
+    # --- 1. k-NN via Qdrant (parallel over bugs) ---
+    log.info("k-NN candidate gen: %d bugs, top_k=%d, workers=%d", len(refs), k, qdrant_workers)
+
+    def _knn_for_ref(ref: BugRef) -> list[tuple[int, int, float]]:
+        with store_lock:
+            vec: Vector | None = store.retrieve_vector(ref.embedding_id)
         if vec is None:
-            continue
-        hits = store.search_neighbors(
-            query_vector=vec,
-            query_bug_id=ref.id,
-            top_k=k,
-            package=ref.package,
-        )
-        for h in hits:
-            if h.score >= knn_min_score:
-                _add(ref.id, h.neighbor_bug_id, h.score, "knn")
+            return []
+        with store_lock:
+            hits = store.search_neighbors(
+                query_vector=vec,
+                query_bug_id=ref.id,
+                top_k=k,
+                package=ref.package,
+            )
+        return [
+            (ref.id, h.neighbor_bug_id, h.score)
+            for h in hits
+            if h.score >= knn_min_score
+        ]
+
+    store_lock = threading.Lock()
+    if qdrant_workers > 1:
+        with ThreadPoolExecutor(max_workers=qdrant_workers) as executor:
+            futures = [executor.submit(_knn_for_ref, ref) for ref in refs]
+            for i, future in enumerate(futures, start=1):
+                for a_id, b_id, score in future.result():
+                    _add(a_id, b_id, score, "knn")
+                if progress_callback is not None:
+                    progress_callback(i)
+    else:
+        for i, ref in enumerate(refs, start=1):
+            for a_id, b_id, score in _knn_for_ref(ref):
+                _add(a_id, b_id, score, "knn")
+            if progress_callback is not None:
+                progress_callback(i)
 
     # --- 2. Blocking pass: every pair sharing a blocking key ---
     block_map: dict[str, list[int]] = {}
