@@ -1,0 +1,1023 @@
+"""blinker command-line interface (Typer)."""
+from __future__ import annotations
+
+import logging
+import sys
+from datetime import datetime, timezone
+from typing import Annotated
+
+import typer
+from rich.table import Table
+
+from blinker.config import get_settings
+from blinker.ui import get_console, set_quiet
+
+app = typer.Typer(
+    name="blinker",
+    help="Centralized bug status for Ubuntu packages.",
+    no_args_is_help=True,
+    add_completion=False,
+)
+console = get_console()
+log = logging.getLogger("blinker")
+
+
+def _configure_logging(level: str) -> None:
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
+        datefmt="%H:%M:%S",
+    )
+
+
+@app.callback()
+def _root(
+    verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Debug logging")] = False,
+    quiet: Annotated[bool, typer.Option("--quiet", "-q", help="Suppress progress bars and reduce logging")] = False,
+) -> None:
+    settings = get_settings()
+    set_quiet(quiet)
+    if quiet:
+        _configure_logging("WARNING")
+    else:
+        _configure_logging("DEBUG" if verbose else settings.log_level)
+
+
+def _resolve_sources(
+    package: str | None,
+    upstream_repo: str | None,
+) -> list["BugSource"]:
+    """Build source adapters enabled for this run based on provided scope."""
+    from blinker.sources.base import BugSource
+    from blinker.sources.github import GitHubSource
+    from blinker.sources.launchpad import LaunchpadSource
+
+    sources: list[BugSource] = []
+    settings = get_settings()
+
+    if package:
+        sources.append(
+            LaunchpadSource(
+                consumer_key=settings.launchpad_consumer_key,
+                access_token=settings.launchpad_access_token,
+            )
+        )
+
+    if upstream_repo:
+        sources.append(GitHubSource(token=settings.github_token))
+
+    return sources
+
+
+def _last_successful_fetch(
+    session: "Session",
+    source: "BugSource",
+    package: str | None,
+    upstream_repo: str | None,
+) -> datetime | None:
+    """Return the started_at of the most recent completed fetch for this scope."""
+    from blinker.models.fetch_run import FetchRun
+    from sqlmodel import select
+
+    stmt = (
+        select(FetchRun)
+        .where(FetchRun.source == source.source, FetchRun.status == "completed")
+        .order_by(FetchRun.started_at.desc())
+        .limit(1)
+    )
+    if package:
+        stmt = stmt.where(FetchRun.package == package)
+    if upstream_repo:
+        stmt = stmt.where(FetchRun.upstream_repo == upstream_repo)
+    run = session.exec(stmt).first()
+    return run.started_at if run else None
+
+
+@app.command(rich_help_panel="Workflow")
+def fetch(
+    package: Annotated[
+        str | None,
+        typer.Option("--package", "-p", help="Ubuntu source package name (Launchpad)"),
+    ] = None,
+    upstream_repo: Annotated[
+        str | None,
+        typer.Option(
+            "--upstream-repo", "-r",
+            help="Upstream GitHub repo as 'owner/name'",
+        ),
+    ] = None,
+    since: Annotated[
+        str | None,
+        typer.Option("--since", help="ISO datetime; only bugs updated after this (GitHub)"),
+    ] = None,
+    full: Annotated[
+        bool,
+        typer.Option("--full", help="Full snapshot: do not restrict by last fetch time"),
+    ] = False,
+    limit: Annotated[
+        int | None,
+        typer.Option("--limit", "-n", help="Maximum number of bugs to fetch per source"),
+    ] = None,
+) -> None:
+    """Fetch bugs from configured sources and persist to SQLite.
+
+    By default this is incremental for GitHub (uses last successful fetch time
+    as `since`). Launchpad fetches the complete bug list but only writes rows
+    whose content actually changed, so subsequent runs are cheap.
+
+    New or changed rows have their Qdrant embedding invalidated so the next
+    `blinker embed` processes only what changed.
+    """
+    from blinker.db import init_db, session_scope
+
+    if not package and not upstream_repo:
+        console.print("[red]Provide --package and/or --upstream-repo[/red]")
+        raise typer.Exit(code=2)
+
+    init_db()
+    since_dt = datetime.fromisoformat(since) if since else None
+    sources = _resolve_sources(package, upstream_repo)
+    if not sources:
+        console.print("[yellow]No sources configured for the given scope.[/yellow]")
+        raise typer.Exit(code=2)
+
+    for source in sources:
+        _run_source(
+            source,
+            package=package,
+            upstream_repo=upstream_repo,
+            since=since_dt,
+            full=full,
+            limit=limit,
+        )
+
+
+def _run_source(
+    source: "BugSource",
+    package: str | None,
+    upstream_repo: str | None,
+    since: datetime | None,
+    full: bool = False,
+    limit: int | None = None,
+) -> None:
+    from blinker.db import session_scope
+    from blinker.models.fetch_run import FetchRun
+    from blinker.sources.normalize import upsert_bug
+
+    source_name = source.source.value
+    run = FetchRun(
+        source=source.source,
+        package=package,
+        upstream_repo=upstream_repo,
+        status="running",
+    )
+    with session_scope() as session:
+        session.add(run)
+        session.flush()
+        run_id = run.id
+
+    # For GitHub, default `since` to last successful fetch unless overridden.
+    # For Launchpad this value is passed through but currently ignored by the
+    # adapter (it re-fetches everything and lets content_hash dedup).
+    effective_since = since
+    if not full and effective_since is None:
+        with session_scope() as session:
+            effective_since = _last_successful_fetch(
+                session, source, package, upstream_repo
+            )
+        if effective_since and source_name == "github":
+            console.print(
+                f"  [{source_name}] incremental since {effective_since.isoformat()}"
+            )
+
+    fetched = created = updated = changed = 0
+    try:
+        from itertools import islice
+
+        from blinker.ui import make_progress
+        from rich.progress import SpinnerColumn, TextColumn
+
+        def _process_raw(raw: "RawBug") -> None:
+            nonlocal fetched, created, updated, changed
+            fetched += 1
+            with session_scope() as session:
+                _, was_created, was_changed = upsert_bug(session, raw)
+                if was_created:
+                    created += 1
+                else:
+                    updated += 1
+                if was_changed:
+                    changed += 1
+
+        with make_progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            transient=True,
+        ) as progress:
+            # 1. Open issues (default for both sources).
+            raw_iter = source.fetch(
+                package=package,
+                upstream_repo=upstream_repo,
+                since=effective_since,
+            )
+            if limit is not None:
+                raw_iter = islice(raw_iter, limit)
+            open_task = progress.add_task(
+                f"[{source_name}] Fetching open issues",
+                total=limit,
+            )
+            for raw in raw_iter:
+                _process_raw(raw)
+                progress.update(
+                    open_task,
+                    advance=1,
+                    description=(
+                        f"[{source_name}] {fetched} fetched "
+                        f"({created} new, {updated} updated, {changed} changed)"
+                    ),
+                )
+
+            # 2. For GitHub incremental runs, also fetch *closed* issues updated
+            # since the last fetch, but only upsert ones we already track. This
+            # keeps statuses accurate without pulling the entire closed backlog.
+            if source_name == "github" and effective_since is not None and upstream_repo:
+                from blinker.models.bug import Bug
+                from sqlmodel import select
+
+                with session_scope() as session:
+                    known_ids = {
+                        b.source_id
+                        for b in session.exec(
+                            select(Bug).where(
+                                Bug.source == "github",
+                                Bug.upstream_repo == upstream_repo,
+                            )
+                        ).all()
+                    }
+                if known_ids:
+                    log.info(
+                        "checking closed GitHub issues for %s (since=%s, %d known ids)",
+                        upstream_repo,
+                        effective_since.isoformat(),
+                        len(known_ids),
+                    )
+                    closed_task = progress.add_task(
+                        f"[{source_name}] Checking closed issues",
+                        total=None,
+                    )
+                    for raw in source.fetch(
+                        package=package,
+                        upstream_repo=upstream_repo,
+                        since=effective_since,
+                        state="closed",
+                    ):
+                        if raw.source_id in known_ids:
+                            _process_raw(raw)
+                            progress.update(
+                                closed_task,
+                                advance=1,
+                                description=(
+                                    f"[{source_name}] {fetched} fetched "
+                                    f"({created} new, {updated} updated, {changed} changed)"
+                                ),
+                            )
+    except Exception as exc:
+        log.exception("%s fetch failed", source_name)
+        with session_scope() as session:
+            db_run = session.get(FetchRun, run_id)
+            if db_run is not None:
+                db_run.status = "failed"
+                db_run.error = str(exc)
+                db_run.finished_at = datetime.now(timezone.utc)
+        raise typer.Exit(code=1)
+
+    with session_scope() as session:
+        db_run = session.get(FetchRun, run_id)
+        if db_run is not None:
+            db_run.status = "completed"
+            db_run.finished_at = datetime.now(timezone.utc)
+            db_run.bugs_fetched = fetched
+            db_run.bugs_created = created
+            db_run.bugs_updated = updated
+            db_run.bugs_changed = changed
+
+    console.print(
+        f"[green]{source_name}[/green]: fetched={fetched} new={created} "
+        f"updated={updated} changed={changed}"
+    )
+
+
+@app.command(rich_help_panel="Inspect")
+def bugs(
+    package: Annotated[str | None, typer.Option("--package", "-p")] = None,
+    source: Annotated[str | None, typer.Option("--source", "-s")] = None,
+    limit: Annotated[int, typer.Option("--limit", "-n")] = 50,
+) -> None:
+    """List bugs in the local DB."""
+    from blinker.db import init_db, session_scope
+    from blinker.models.bug import Bug
+    from sqlmodel import select
+
+    init_db()
+    with session_scope() as session:
+        stmt = select(Bug)
+        if package:
+            stmt = stmt.where(Bug.package == package)
+        if source:
+            stmt = stmt.where(Bug.source == source)
+        stmt = stmt.order_by(Bug.updated_at.desc()).limit(limit)
+        rows = list(session.exec(stmt))
+        # Eagerly load and detach so we can render outside the session.
+        for b in rows:
+            session.refresh(b)
+            session.expunge(b)
+
+    table = Table(title=f"Bugs ({len(rows)})")
+    table.add_column("id", justify="right")
+    table.add_column("source")
+    table.add_column("src_id")
+    table.add_column("pkg")
+    table.add_column("status")
+    table.add_column("title", overflow="fold")
+    for b in rows:
+        table.add_row(
+            str(b.id),
+            b.source.value,
+            b.source_id,
+            b.package or "",
+            b.status.value,
+            b.title,
+        )
+    console.print(table)
+
+
+@app.command(rich_help_panel="Workflow")
+def embed(
+    package: Annotated[str | None, typer.Option("--package", "-p")] = None,
+    batch_size: Annotated[int, typer.Option("--batch", help="Embedding batch size")] = 32,
+    force: Annotated[
+        bool, typer.Option("--force", help="Re-embed even if content_hash unchanged")
+    ] = False,
+) -> None:
+    """Embed bugs into Qdrant. Skips bugs already embedded unless --force."""
+    from blinker.db import init_db, session_scope
+    from blinker.embed.factory import get_embedder
+    from blinker.embed.qdrant_client import QdrantStore
+    from blinker.models.bug import Bug
+    from sqlmodel import select
+
+    init_db()
+    settings = get_settings()
+    embedder = get_embedder(settings)
+    store = QdrantStore(
+        url=settings.qdrant_url,
+        api_key=settings.qdrant_api_key,
+    )
+    try:
+        with session_scope() as session:
+            stmt = select(Bug)
+            if package:
+                stmt = stmt.where(Bug.package == package)
+            if not force:
+                stmt = stmt.where(Bug.embedding_id.is_(None))  # type: ignore[arg-type]
+            bugs = list(session.exec(stmt))
+            if not bugs:
+                console.print("[green]No bugs need embedding.[/green]")
+                return
+            console.print(f"Embedding {len(bugs)} bugs (model={embedder.model_name})...")
+
+            # Probe dimensionality then ensure collection exists.
+            _ = embedder.embed_text("dimensionality probe")
+            store.ensure_collection(embedder.dim)
+
+            from blinker.ui import make_progress
+            from rich.progress import BarColumn, TaskProgressColumn, TextColumn
+
+            with make_progress(
+                TextColumn("[progress.description]{task.description}"),
+                BarColumn(),
+                TaskProgressColumn(),
+                TextColumn("({task.completed}/{task.total})"),
+                transient=True,
+            ) as progress:
+                task = progress.add_task("Embedding bugs", total=len(bugs))
+                for i in range(0, len(bugs), batch_size):
+                    chunk = bugs[i : i + batch_size]
+                    # Remove stale vectors for these bugs so re-embedding does not
+                    # leave duplicate points with different embedding_id values.
+                    bug_ids = [b.id for b in chunk]  # type: ignore[misc]
+                    if bug_ids:
+                        store.delete_by_bug_ids(bug_ids)
+                    texts = [b.as_indexable_text() for b in chunk]
+                    vectors = embedder.embed_texts(texts)
+                    store.upsert_batch(list(zip(chunk, vectors, strict=True)))
+                    # Persist embedding_id back to the bugs (set by upsert_batch).
+                    now = datetime.now(timezone.utc)
+                    for b in chunk:
+                        b.embedded_at = now
+                        session.add(b)
+                    session.commit()
+                    progress.update(task, advance=len(chunk))
+            console.print(f"[green]Embedded {len(bugs)} bugs into Qdrant.[/green]")
+    finally:
+        store.close()
+
+
+@app.command(name="dedup", rich_help_panel="Workflow")
+def dedup_cmd(
+    package: Annotated[str | None, typer.Option("--package", "-p")] = None,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Print candidate pairs; do not cluster"),
+    ] = False,
+    top_k: Annotated[int | None, typer.Option("--top-k")] = None,
+    knn_min_score: Annotated[
+        float,
+        typer.Option("--min-score", help="Min cosine to keep a k-NN candidate"),
+    ] = 0.65,
+    cross_source_only: Annotated[
+        bool,
+        typer.Option(
+            "--cross-source-only",
+            help="Only compare bugs from different trackers (e.g. Launchpad ↔ GitHub)",
+        ),
+    ] = False,
+    batch_size: Annotated[
+        int,
+        typer.Option("--batch-size", help="Number of pairs per LLM call"),
+    ] = 10,
+    min_title_similarity: Annotated[
+        float,
+        typer.Option(
+            "--min-title-similarity",
+            help="Minimum lexical title/body similarity for blocking-only candidates",
+        ),
+    ] = 0.10,
+    force: Annotated[
+        bool,
+        typer.Option("--force", help="Ignore cached verdicts and re-verify all pairs"),
+    ] = False,
+) -> None:
+    """Find duplicate candidates via k-NN (Qdrant) ∪ blocking keys.
+
+    By default this runs the LLM verify agent on each candidate pair, then
+    clusters verified duplicates via Union-Find and persists them to SQLite.
+
+    Pair verdicts are cached so interrupted runs can be resumed and unchanged
+    pairs are not re-verified on subsequent runs.
+
+    Use --dry-run to preview candidate pairs without calling the LLM or
+    writing clusters.
+    """
+    from blinker.db import init_db, session_scope
+    from blinker.dedup.candidates import generate_candidates
+    from blinker.dedup.clusterer import VerifiedPair, cluster_pairs
+    from blinker.dedup.pair_verdicts import (
+        is_fresh,
+        load_verdicts,
+        save_verdicts,
+        verdict_to_verified_pair,
+    )
+    from blinker.dedup.verify_agent import build_batch_agent, verify_batch
+    from blinker.embed.factory import get_embedder
+    from blinker.embed.qdrant_client import QdrantStore
+    from blinker.models.bug import Bug
+    from blinker.models.dedup_run import DedupRun
+    from blinker.ui import make_progress
+    from rich.progress import BarColumn, SpinnerColumn, TaskProgressColumn, TextColumn
+    from rich.prompt import Confirm
+    from sqlmodel import select
+
+    init_db()
+    settings = get_settings()
+    embedder = get_embedder(settings)
+    store = QdrantStore(
+        url=settings.qdrant_url,
+        api_key=settings.qdrant_api_key,
+    )
+    run_id: int | None = None
+
+    def _complete_run(status: str, error: str | None = None) -> None:
+        if run_id is None:
+            return
+        with session_scope() as session:
+            db_run = session.get(DedupRun, run_id)
+            if db_run is not None:
+                db_run.status = status
+                db_run.finished_at = datetime.now(timezone.utc)
+                db_run.error = error
+                session.add(db_run)
+
+    def _confirm_interrupt() -> bool:
+        """Ask the user whether to stop and save progress."""
+        if not sys.stdin.isatty():
+            return True
+        try:
+            return Confirm.ask("Stop and save progress?", default=False)
+        except KeyboardInterrupt:
+            return True
+
+    try:
+        with session_scope() as session:
+            run = DedupRun(package=package, status="running")
+            session.add(run)
+            session.flush()
+            run_id = run.id
+
+        candidates = generate_candidates(
+            embedder=embedder,
+            store=store,
+            settings=settings,
+            package=package,
+            top_k=top_k,
+            knn_min_score=knn_min_score,
+            cross_source_only=cross_source_only,
+            min_title_similarity=min_title_similarity,
+        )
+
+        if not candidates:
+            console.print("[yellow]No candidate pairs found.[/yellow]")
+            _complete_run("completed")
+            return
+
+        # Resolve bug data for display + LLM verification.
+        ids = {p.a for p in candidates} | {p.b for p in candidates}
+        with session_scope() as session:
+            rows = list(session.exec(select(Bug).where(Bug.id.in_(ids))))  # type: ignore[attr-defined]
+            # Eagerly load all attributes then expunge so objects survive
+            # outside the session (needed for both display and verify_batch).
+            for b in rows:
+                session.refresh(b)
+                session.expunge(b)
+            bug_by_id: dict[int, Bug] = {b.id: b for b in rows}  # type: ignore[index]
+
+        # Print candidate table (always, for visibility).
+        table = Table(title=f"Candidate pairs ({len(candidates)})")
+        table.add_column("a", justify="right")
+        table.add_column("src")
+        table.add_column("title_a", overflow="fold")
+        table.add_column("b", justify="right")
+        table.add_column("src")
+        table.add_column("title_b", overflow="fold")
+        table.add_column("score", justify="right")
+        table.add_column("via")
+        for p in candidates:
+            ba = bug_by_id.get(p.a)
+            bb = bug_by_id.get(p.b)
+            table.add_row(
+                str(p.a),
+                f"{ba.source.value}#{ba.source_id}" if ba else "?",
+                ba.title if ba else "?",
+                str(p.b),
+                f"{bb.source.value}#{bb.source_id}" if bb else "?",
+                bb.title if bb else "?",
+                f"{p.score:.3f}",
+                p.source,
+            )
+        console.print(table)
+
+        if dry_run:
+            _complete_run("completed")
+            console.print(
+                "[dim]--dry-run: skipping LLM verification + clustering.[/dim]"
+            )
+            return
+
+        # --- LLM verify + Union-Find clustering ---
+        if not settings.openrouter_api_key:
+            _complete_run("failed", error="OPENROUTER_API_KEY missing")
+            console.print(
+                "[red]OPENROUTER_API_KEY is required for LLM verification. "
+                "Set it in .env or use --dry-run.[/red]"
+            )
+            raise typer.Exit(code=2)
+
+        AUTO_ACCEPT_SCORE = 0.90
+        AUTO_REJECT_SCORE = 0.60
+
+        verified: list[VerifiedPair] = []
+        auto_accepted = 0
+        auto_rejected = 0
+        skipped = 0
+        reused = 0
+
+        # 1. Short-circuit obvious cases from k-NN score and load cached verdicts.
+        cached_verdicts: dict[tuple[int, int], "PairVerdict"] = {}
+        if not force:
+            with session_scope() as session:
+                cached_verdicts = load_verdicts(
+                    session, [(p.a, p.b) for p in candidates]
+                )
+
+        llm_candidates: list[tuple[int, int, float]] = []
+        for pair in candidates:
+            ba = bug_by_id.get(pair.a)
+            bb = bug_by_id.get(pair.b)
+            if ba is None or bb is None:
+                skipped += 1
+                continue
+            if pair.source == "knn" and pair.score >= AUTO_ACCEPT_SCORE:
+                verified.append(
+                    VerifiedPair(
+                        a=pair.a,
+                        b=pair.b,
+                        confidence=0.95,
+                        reason="High cosine similarity (auto-accepted)",
+                    )
+                )
+                auto_accepted += 1
+                continue
+            if pair.source == "knn" and pair.score <= AUTO_REJECT_SCORE:
+                auto_rejected += 1
+                continue
+
+            key = (pair.a, pair.b) if pair.a < pair.b else (pair.b, pair.a)
+            verdict = cached_verdicts.get(key)
+            if not force and is_fresh(verdict, ba, bb):
+                vp = verdict_to_verified_pair(verdict)
+                if vp is not None:
+                    verified.append(vp)
+                reused += 1
+            else:
+                llm_candidates.append((pair.a, pair.b, pair.score))
+
+        console.print(
+            f"\n[bold]Verifying {len(llm_candidates)} pairs via LLM[/bold] "
+            f"({auto_accepted} auto-accepted, {auto_rejected} auto-rejected, "
+            f"{reused} reused, batch_size={batch_size})..."
+        )
+
+        # 2. Batch-verify the remaining candidates.
+        agent = build_batch_agent(settings)
+        new_verified_count = 0
+        interrupted = False
+
+        with make_progress(
+            TextColumn("[progress.description]{task.description}"),
+            BarColumn(),
+            TaskProgressColumn(),
+            TextColumn("({task.completed}/{task.total})"),
+            transient=True,
+        ) as progress:
+            task = progress.add_task("Verifying pairs", total=len(llm_candidates))
+            batch_idx = 0
+            while batch_idx < len(llm_candidates) and not interrupted:
+                batch = llm_candidates[batch_idx : batch_idx + batch_size]
+                bug_pairs: list[tuple[Bug, Bug]] = [
+                    (bug_by_id[a], bug_by_id[b]) for a, b, _ in batch
+                ]
+
+                try:
+                    verdicts = verify_batch(agent, bug_pairs)
+                except KeyboardInterrupt:
+                    if _confirm_interrupt():
+                        interrupted = True
+                        break
+                    continue
+                except Exception as exc:
+                    log.warning("verify_batch failed for batch %d: %s", batch_idx, exc)
+                    skipped += len(batch)
+                    batch_idx += batch_size
+                    progress.update(task, advance=len(batch))
+                    continue
+
+                for (a, b, _score), verdict in zip(batch, verdicts, strict=True):
+                    tag = "DUP" if verdict.duplicate else "no"
+                    console.print(
+                        f"  [#{batch_idx + 1}-{batch_idx + len(batch)}] "
+                        f"#{a}↔#{b} {tag} conf={verdict.confidence:.2f} — {verdict.reason[:80]}"
+                    )
+                    if (
+                        verdict.duplicate
+                        and verdict.confidence >= settings.dedup_confidence_threshold
+                    ):
+                        verified.append(
+                            VerifiedPair(
+                                a=a,
+                                b=b,
+                                confidence=verdict.confidence,
+                                reason=verdict.reason,
+                            )
+                        )
+
+                # Persist this batch's verdicts and update the run record so an
+                # interrupt does not lose progress.
+                with session_scope() as session:
+                    save_verdicts(
+                        session,
+                        [(a, b) for a, b, _ in batch],
+                        verdicts,
+                        bug_by_id,
+                    )
+                    new_verified_count += len(batch)
+                    db_run = session.get(DedupRun, run_id)
+                    if db_run is not None:
+                        db_run.candidates_total = len(candidates)
+                        db_run.verified_count = new_verified_count
+                        db_run.reused_count = reused
+                        session.add(db_run)
+
+                batch_idx += batch_size
+                progress.update(task, advance=len(batch))
+
+        if interrupted:
+            _complete_run("interrupted")
+            console.print(
+                "\n[yellow]Interrupted. Saving verified duplicates found so far...[/yellow]"
+            )
+        else:
+            _complete_run("completed")
+
+        console.print(
+            f"\nVerified: {len(verified)} duplicates, "
+            f"{auto_rejected} auto-rejected, {skipped} skipped/errored, "
+            f"{reused} reused."
+        )
+
+        if not verified:
+            console.print("[yellow]No verified duplicates to cluster.[/yellow]")
+            return
+
+        with make_progress(
+            TextColumn("[progress.description]{task.description}"),
+            SpinnerColumn(),
+            transient=True,
+        ) as progress:
+            progress.add_task("Clustering duplicates", total=None)
+            result = cluster_pairs(verified)
+
+        console.print(
+            f"[green]Clustering done:[/green] "
+            f"{result.clusters_created} created, {result.clusters_updated} updated, "
+            f"{result.bugs_assigned} bugs assigned, {result.total_clusters} total clusters."
+        )
+    except KeyboardInterrupt:
+        if run_id is not None and _confirm_interrupt():
+            _complete_run("interrupted")
+            if verified:
+                console.print(
+                    "\n[yellow]Interrupted. Saving verified duplicates found so far...[/yellow]"
+                )
+                cluster_pairs(verified)
+            console.print("[yellow]Progress saved.[/yellow]")
+            raise typer.Exit(code=0)
+        raise
+    finally:
+        store.close()
+
+
+@app.command(rich_help_panel="Inspect")
+def clusters(
+    package: Annotated[str | None, typer.Option("--package", "-p")] = None,
+    limit: Annotated[int, typer.Option("--limit", "-n")] = 50,
+) -> None:
+    """List duplicate clusters."""
+    from blinker.db import init_db, session_scope
+    from blinker.models.bug import Bug
+    from blinker.models.cluster import Cluster, ClusterMembership
+    from sqlmodel import select
+
+    init_db()
+    with session_scope() as session:
+        stmt = select(Cluster)
+        if package:
+            stmt = stmt.where(Cluster.package == package)
+        stmt = stmt.order_by(Cluster.member_count.desc()).limit(limit)
+        cluster_rows = list(session.exec(stmt))
+
+        cluster_ids = [c.id for c in cluster_rows if c.id is not None]
+        # Fetch members for each cluster within the same session.
+        member_rows = list(
+            session.exec(
+                select(ClusterMembership, Bug).where(
+                    ClusterMembership.bug_id == Bug.id,  # type: ignore[arg-type]
+                    ClusterMembership.cluster_id.in_(cluster_ids),  # type: ignore[attr-defined]
+                )
+            )
+        ) if cluster_ids else []
+
+        # Detach: collect only the plain values we need for display.
+        cluster_data = [
+            (c.id, c.package, c.member_count, c.canonical_bug_id)
+            for c in cluster_rows
+        ]
+        members_by_cluster: dict[int, list[tuple[int, str, str, str, float]]] = {}
+        for membership, bug in member_rows:
+            members_by_cluster.setdefault(membership.cluster_id, []).append(
+                (bug.id, bug.source.value, bug.source_id, bug.title, membership.confidence or 0.0)
+            )
+
+    if not cluster_data:
+        console.print("[yellow]No clusters found.[/yellow]")
+        return
+
+    table = Table(title=f"Clusters ({len(cluster_data)})")
+    table.add_column("cid", justify="right")
+    table.add_column("pkg")
+    table.add_column("members", justify="right")
+    table.add_column("canonical title", overflow="fold")
+    table.add_column("sources")
+    for cid, cpkg, cmembers, canonical_id in cluster_data:
+        members = members_by_cluster.get(cid or -1, [])
+        sources = ", ".join(sorted({src for _, src, _, _, _ in members}))
+        canonical_title = next(
+            (title for bid, _, _, title, _ in members if bid == canonical_id),
+            "?",
+        )
+        table.add_row(
+            str(cid),
+            cpkg or "",
+            str(cmembers),
+            canonical_title,
+            sources,
+        )
+    console.print(table)
+
+    # Show member details for each cluster.
+    for cid, cpkg, cmembers, canonical_id in cluster_data:
+        members = members_by_cluster.get(cid or -1, [])
+        if not members:
+            continue
+        console.print(f"\n[bold]Cluster {cid}[/bold] ({cmembers} members):")
+        mtable = Table()
+        mtable.add_column("bug_id", justify="right")
+        mtable.add_column("source")
+        mtable.add_column("title", overflow="fold")
+        mtable.add_column("conf", justify="right")
+        for bid, src, sid, title, conf in sorted(members, key=lambda m: -m[4]):
+            mtable.add_row(
+                str(bid), f"{src}#{sid}",
+                title, f"{conf:.2f}",
+            )
+        console.print(mtable)
+
+
+@app.command(rich_help_panel="Workflow")
+def classify(
+    package: Annotated[str | None, typer.Option("--package", "-p")] = None,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Skip LLM calls; show clusters that would be classified"),
+    ] = False,
+) -> None:
+    """Categorize clusters and assign rank scores.
+
+    Requires OPENROUTER_API_KEY. Writes category + rank_score to Cluster rows
+    and creates Categorization audit rows.
+    """
+    from blinker.classify.pipeline import classify_and_rank
+    from blinker.db import init_db, session_scope
+    from blinker.models.cluster import Cluster
+    from sqlmodel import select
+
+    init_db()
+    settings = get_settings()
+
+    if dry_run:
+        with session_scope() as session:
+            stmt = select(Cluster)
+            if package:
+                stmt = stmt.where(Cluster.package == package)
+            rows = list(session.exec(stmt.order_by(Cluster.rank_score.desc())))
+            cluster_data = [(c.id, c.member_count, c.canonical_bug_id) for c in rows]
+        console.print(f"[dim]Dry-run: {len(cluster_data)} clusters would be classified/ranked.[/dim]")
+        for cid, members, canonical_id in cluster_data:
+            console.print(f"  cluster {cid}: {members} members — canonical bug {canonical_id}")
+        return
+
+    if not settings.openrouter_api_key:
+        console.print("[red]OPENROUTER_API_KEY is required for classification.[/red]")
+        raise typer.Exit(code=2)
+
+    categorized, skipped = classify_and_rank(settings, package=package)
+    console.print(
+        f"[green]Classified {categorized} clusters[/green] ({skipped} skipped due to errors)."
+    )
+
+
+@app.command(rich_help_panel="Inspect")
+def report(
+    package: Annotated[str, typer.Option("--package", "-p")],
+    top_clusters: Annotated[int, typer.Option("--top-clusters", help="Top ranked clusters to show")] = 10,
+) -> None:
+    """Print a summary report (counts by status/source/category)."""
+    from blinker.db import init_db, session_scope
+    from blinker.models.bug import Bug
+    from blinker.models.cluster import Cluster
+    from sqlmodel import select
+
+    init_db()
+    with session_scope() as session:
+        stmt = select(Bug).where(Bug.package == package)
+        rows = list(session.exec(stmt))
+        for b in rows:
+            session.refresh(b)
+            session.expunge(b)
+
+    if not rows:
+        console.print(f"[yellow]No bugs found for package '{package}'.[/yellow]")
+        raise typer.Exit(code=0)
+
+    by_source: dict[str, int] = {}
+    by_status: dict[str, int] = {}
+    for b in rows:
+        by_source[b.source.value] = by_source.get(b.source.value, 0) + 1
+        by_status[b.status.value] = by_status.get(b.status.value, 0) + 1
+
+    console.print(f"[bold]Report for {package}[/bold]  (total: {len(rows)})")
+    table = Table(title="By source")
+    table.add_column("source")
+    table.add_column("count", justify="right")
+    for k, v in sorted(by_source.items()):
+        table.add_row(k, str(v))
+    console.print(table)
+
+    table = Table(title="By status")
+    table.add_column("status")
+    table.add_column("count", justify="right")
+    for k, v in sorted(by_status.items()):
+        table.add_row(k, str(v))
+    console.print(table)
+
+    # Cluster ranking table (if any clusters exist).
+    with session_scope() as session:
+        cluster_rows = list(
+            session.exec(
+                select(Cluster)
+                .where(Cluster.package == package)
+                .order_by(Cluster.rank_score.desc())
+                .limit(top_clusters)
+            )
+        )
+        # Resolve canonical titles in the same session.
+        cluster_data = []
+        canonical_ids = [c.canonical_bug_id for c in cluster_rows if c.canonical_bug_id is not None]
+        canonical_by_id = {}
+        if canonical_ids:
+            canonicals = list(session.exec(select(Bug).where(Bug.id.in_(canonical_ids))))  # type: ignore[attr-defined]
+            for bug in canonicals:
+                session.refresh(bug)
+                session.expunge(bug)
+                canonical_by_id[bug.id] = bug
+        for c in cluster_rows:
+            canonical = canonical_by_id.get(c.canonical_bug_id)
+            cluster_data.append((
+                c.id, c.member_count, c.category or "—",
+                c.subcategory or "—", c.rank_score, canonical.title if canonical else "?",
+            ))
+
+    if cluster_data:
+        table = Table(title=f"Top clusters (rank)  ({len(cluster_rows)} shown)")
+        table.add_column("id", justify="right")
+        table.add_column("members", justify="right")
+        table.add_column("category")
+        table.add_column("subcategory")
+        table.add_column("score", justify="right")
+        table.add_column("canonical title", overflow="fold")
+        for cid, members, cat, sub, score, title in cluster_data:
+            table.add_row(
+                str(cid), str(members), cat, sub,
+                f"{score:.1f}", title,
+            )
+        console.print(table)
+    else:
+        console.print("[dim]No clusters yet — run `blinker dedup` and `blinker classify`.[/dim]")
+
+
+@app.command(rich_help_panel="Serve")
+def serve(
+    host: Annotated[str, typer.Option("--host")] = "127.0.0.1",
+    port: Annotated[int, typer.Option("--port")] = 8000,
+) -> None:
+    """Run the FastAPI web dashboard."""
+    import uvicorn
+
+    from blinker.db import init_db
+
+    init_db()
+    settings = get_settings()
+    console.print(f"[green]Serving blinker at http://{host}:{port}[/green]")
+    uvicorn.run(
+        "blinker.api.main:app",
+        host=host,
+        port=port,
+        reload=False,
+        log_level=settings.log_level.lower(),
+    )
+
+
+@app.command(rich_help_panel="Setup")
+def init() -> None:
+    """Create the SQLite schema (idempotent)."""
+    from blinker.db import init_db
+
+    init_db()
+    console.print("[green]Schema initialized.[/green]")
+
+
+def main() -> None:
+    app()
+
+
+if __name__ == "__main__":
+    main()

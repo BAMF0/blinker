@@ -1,0 +1,50 @@
+[project]
+name = "blinker"
+version = "0.1.0"
+description = "Centralized bug status for Ubuntu packages: dedup + rank bugs across Launchpad and upstream trackers."
+readme = "README.md"
+authors = [
+    { name = "Simon Johnsson", email = "simon.johnsson@canonical.com" }
+]
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.32",
+    "jinja2>=3.1",
+    "sqlmodel>=0.0.22",
+    "typer>=0.15",
+    "rich>=13.9",
+    "pydantic>=2.10",
+    "pydantic-settings>=2.7",
+    "pydantic-ai>=0.0.40",
+    "httpx>=0.28",
+    "qdrant-client>=1.12",
+    "launchpadlib>=1.11",
+    "PyGithub>=2.5",
+    "tenacity>=9.0",
+    "python-dotenv>=1.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3",
+    "pytest-asyncio>=0.25",
+    "respx>=0.21",
+]
+local = [
+    "fastembed>=0.4",
+]
+
+[project.scripts]
+blinker = "blinker.cli:app"
+
+[build-system]
+requires = ["uv_build>=0.9.27,<0.10.0"]
+build-backend = "uv_build"
+
+[tool.uv]
+package = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"

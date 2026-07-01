@@ -1,0 +1,179 @@
+# blinker
+
+Centralized bug status for a single Ubuntu package. `blinker` pulls bugs from
+Launchpad and upstream GitHub issue trackers, embeds them, detects likely
+duplicates with vector similarity + an LLM judge, clusters them with a
+Union-Find data structure, and ranks/categorizes the clusters so you can see
+where the most important issues lie.
+
+## What it does
+
+1. **Fetch** — pulls bug data from Launchpad (`launchpadlib`) and/or GitHub
+   (`PyGithub`) and stores a normalized copy in SQLite.
+2. **Embed** — turns bug text into dense vectors using either OpenRouter or a
+   local ONNX model (`fastembed`), stored in Qdrant.
+3. **Dedup** — combines Qdrant k-NN search with cheap blocking keys to find
+   candidate duplicate pairs, then uses a Pydantic-AI agent (via OpenRouter) to
+   verify them.
+4. **Cluster** — feeds verified duplicates into a Union-Find structure and
+   persists the clusters.
+5. **Classify & rank** — another agent categorizes each cluster and a
+   deterministic heuristic scores it by severity, cluster size, recency, and
+   open-bug ratio.
+6. **Serve** — FastAPI dashboard with JSON API and an HTML report.
+
+## Quick start
+
+### 1. Install dependencies
+
+This project uses [`uv`](https://docs.astral.sh/uv/).
+
+```bash
+uv sync --extra dev --extra local
+```
+
+- `--extra local` installs `fastembed` for local embedding fallback.
+- `--extra dev` installs pytest and test utilities.
+
+### 2. Configure environment
+
+Copy the example file and fill in your credentials:
+
+```bash
+cp .env.example .env
+```
+
+At minimum you need:
+
+| Variable | Why |
+|----------|-----|
+| `GITHUB_TOKEN` | Higher GitHub API rate limits; read-only on public repos works without it. |
+| `OPENROUTER_API_KEY` | Required for LLM duplicate verification and categorization. |
+| `OPENROUTER_CHAT_MODEL` | Defaults to `openai/gpt-4o-mini`; any OpenRouter chat model works. |
+| `OPENROUTER_EMBEDDING_MODEL` | Optional. If unset, `blinker` falls back to the local `bge-small-en-v1.5` model. |
+
+Launchpad anonymous read access is enough for public bugs, so Launchpad
+credentials are optional.
+
+### 3. Start Qdrant
+
+Vectors are stored in Qdrant. The easiest way to run it locally:
+
+```bash
+docker compose up -d qdrant
+# or with podman:
+podman run -d --name blinker-qdrant -p 6333:6333 -p 6334:6334 docker.io/qdrant/qdrant:latest
+```
+
+### 4. Run the pipeline
+
+For an Ubuntu source package with a known upstream GitHub repo:
+
+```bash
+# 1. Fetch bugs
+uv run blinker fetch -p <package> -r owner/repo
+
+# 2. Embed them (local fallback if no OpenRouter embedding model configured)
+uv run blinker embed -p <package>
+
+# 3. Find and verify duplicates, then cluster them
+uv run blinker dedup -p <package> --cross-source-only
+
+# You can also control thresholds, batching, and caching:
+#   --cross-source-only        only compare Launchpad ↔ GitHub (much fewer LLM calls)
+#   --min-score 0.70           keep only higher-confidence embedding neighbours
+#   --min-title-similarity 0.1 lexical gate for blocking-only candidates (default 0.10)
+#   --batch-size 20            verify 20 pairs per LLM prompt
+#   --force                    ignore cached verdicts and re-verify everything
+#   --quiet                    suppress progress bars
+uv run blinker dedup -p <package> --cross-source-only --min-score 0.70 --batch-size 20
+
+# Tighten the lexical gate if you are getting too many blocking candidates.
+uv run blinker dedup -p <package> --cross-source-only --min-title-similarity 0.20
+
+# Preview candidates without calling the LLM
+uv run blinker dedup -p <package> --cross-source-only --dry-run
+
+# Dedup is resumable: pair verdicts are cached after every batch. If you press
+# Ctrl+C, you will be asked whether to stop and save progress.
+
+# 4. Categorize and rank clusters
+uv run blinker classify -p <package>
+
+# 5. CLI report
+uv run blinker report -p <package>
+
+# 6. Web dashboard
+uv run blinker serve
+```
+
+Then open:
+
+- Package index: `http://127.0.0.1:8000/`
+- Package dashboard: `http://127.0.0.1:8000/packages/<package>`
+- API docs: `http://127.0.0.1:8000/docs`
+- Report JSON: `http://127.0.0.1:8000/api/packages/<package>/report`
+
+### Incremental sync
+
+By default `fetch` is incremental:
+
+- **GitHub** fetches only **open** issues. On subsequent runs it uses the last
+  successful fetch time as `since` for open issues, and also checks recently
+  updated **closed** issues for IDs it already tracks so their status is updated
+  without pulling the entire closed backlog.
+- **Launchpad** re-fetches the full list but only writes rows whose content hash
+  changed.
+
+When a bug's content changes, its old Qdrant embedding is invalidated and the
+next `embed` run re-embeds only the changed bugs.
+
+Use `--full` to force a full snapshot and `--limit`/`-n` to cap the number of
+bugs fetched per source:
+
+```bash
+uv run blinker fetch -p <package> -r owner/repo --full -n 200
+```
+
+## CLI commands
+
+Commands are grouped in `--help` by workflow:
+
+```text
+Workflow
+  fetch     Fetch bugs from configured sources and persist to SQLite.
+  embed     Embed bugs into Qdrant. Skips bugs already embedded unless --force.
+  dedup     Find duplicate candidates via k-NN (Qdrant) ∪ blocking keys.
+  classify  Categorize clusters and assign rank scores.
+
+Inspect
+  bugs      List bugs in the local DB.
+  clusters  List duplicate clusters.
+  report    Print a summary report (counts by status/source/category).
+
+Serve
+  serve     Run the FastAPI web dashboard.
+
+Setup
+  init      Create the SQLite schema (idempotent).
+```
+
+## Architecture
+
+- **Language**: Python 3.12+ with FastAPI, SQLModel, Pydantic-AI, Typer, Qdrant
+- **Relational store**: SQLite (`blinker.db` by default)
+- **Vector store**: Qdrant with HNSW/cosine indexing
+- **Duplicate detection**: vector k-NN + blocking keys → lexical title/body
+  similarity gate → LLM verification → Union-Find clustering
+- **Ranking**: deterministic heuristic using severity, cluster size, recency,
+  and open-bug ratio
+
+## Tests
+
+```bash
+uv run pytest
+```
+
+## License
+
+Add your license here.
