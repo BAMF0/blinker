@@ -39,7 +39,8 @@ uv sync --extra dev --extra local --extra web  # also install web dashboard
 
 - `--extra local` installs `fastembed` for local embedding fallback.
 - `--extra dev` installs pytest and test utilities.
-- `--extra web` installs `fastapi`, `uvicorn`, `jinja2` for the web dashboard (optional — all CLI commands work without it).
+- `--extra web` installs `fastapi`, `uvicorn`, `jinja2` for the web dashboard
+  (optional — all CLI commands work without it).
 
 ### 2. Configure environment
 
@@ -84,23 +85,22 @@ uv run blinker fetch -p <package> -r owner/repo
 #   --fetch-workers 8          concurrent GitHub page fetches (default 4)
 #   --upsert-batch-size 50     bugs per SQLite transaction (default 100)
 uv run blinker fetch -p <package> -r owner/repo --fetch-workers 8 --upsert-batch-size 50
-```
 
 # 2. Embed them (local fallback if no OpenRouter embedding model configured)
 uv run blinker embed -p <package>
 
 # 3. Find and verify duplicates, then cluster them
-#    scope can be `all` (default), `cross` (Launchpad ↔ GitHub), or `within`.
+#    scope can be `all` (default), `cross` (Launchpad <-> GitHub), or `within`.
 uv run blinker dedup -p <package> --scope cross
 
 # Within a single source (e.g. GitHub-only duplicates)
 uv run blinker dedup -p <package> --scope within --source github
 
 # You can also control thresholds, batching, caching, and concurrency:
-#   --scope cross              only compare Launchpad ↔ GitHub (fewer LLM calls)
+#   --scope cross              only compare Launchpad <-> GitHub (fewer LLM calls)
 #   --scope within --source X  only compare bugs already inside source X
 #   --min-score 0.70           keep only higher-confidence embedding neighbours
-#   --min-title-similarity 0.1 lexical gate for blocking-only candidates (default 0.10)
+#   --min-title-similarity 0.1 lexical gate for blocking-only candidates (default 0.30)
 #   --batch-size 20            verify 20 pairs per LLM prompt
 #   --llm-workers 4            concurrent LLM batches (default 2)
 #   --qdrant-workers 8         concurrent Qdrant searches (default 4)
@@ -144,12 +144,17 @@ Then open:
 - Report JSON: `http://127.0.0.1:8000/api/packages/<package>/report`
 
 The dashboard supports the full CLI workflow from the browser:
-- **Fetch, embed, dedup, classify, actions** can all be triggered from the pipeline control panel.
+
+- **Fetch, embed, dedup, classify, actions** can all be triggered from the
+  pipeline control panel.
+- Dedup has four substages: **Scan** (CPU-only), **Verify** (LLM), **Full**
+  (scan + verify), and **Audit** (adversarial evaluation).
 - Live progress is streamed via SSE (Server-Sent Events).
 - Bug/cluster/action tables support pagination, filtering, and search via HTMX.
 - Charts show bug distribution by source, status, category, and rank score.
 - Cluster detail pages include an interactive relationship graph (vis-network).
 - Suggested actions can be dismissed or marked as applied inline.
+- Add new packages directly from the web UI.
 
 ### Incremental sync
 
@@ -181,7 +186,8 @@ Commands are grouped in `--help` by workflow:
 Workflow
   fetch     Fetch bugs from configured sources and persist to SQLite.
   embed     Embed bugs into Qdrant. Skips bugs already embedded unless --force.
-  dedup     Find duplicate candidates via k-NN (Qdrant) ∪ blocking keys.
+  dedup     Find duplicate candidates via k-NN (Qdrant) + blocking keys.
+            Subcommands: scan (CPU-only), verify (LLM), audit (adversarial).
   classify  Categorize clusters and assign rank scores.
   actions   Generate suggested actions for a package's clusters.
 
@@ -202,13 +208,15 @@ Setup
 - **Language**: Python 3.12+ with FastAPI, SQLModel, Pydantic-AI, Typer, Qdrant
 - **Relational store**: SQLite (`blinker.db` by default)
 - **Vector store**: Qdrant with HNSW/cosine indexing
-- **Duplicate detection**: vector k-NN + blocking keys → lexical title/body
-  similarity gate → LLM verification → Union-Find clustering
+- **Duplicate detection**: vector k-NN + blocking keys, lexical title/body
+  similarity gate, LLM verification, Union-Find clustering
 - **Ranking**: deterministic heuristic using severity, cluster size, recency,
   and open-bug ratio
-- **Suggested actions**: hybrid rules + LLM agent → persisted recommendations
-  (mark duplicates, forward upstream, close stale, prioritize, request info,
-  split cluster, merge clusters) with status tracking
+- **Suggested actions**: hybrid rules + LLM agent producing persisted
+  recommendations (mark duplicates, forward upstream, close stale, prioritize,
+  request info, split cluster, merge clusters) with status tracking
+- **Web UI**: optional `[web]` extra — Tailwind CSS, HTMX, Alpine.js, Chart.js,
+  vis-network (all via CDN, no npm build step). Grafana-inspired dark theme.
 
 ## Tests
 
@@ -218,4 +226,4 @@ uv run pytest
 
 ## License
 
-Add your license here.
+This project is licensed under the [GNU General Public License v3.0](LICENSE).
