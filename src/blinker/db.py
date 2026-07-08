@@ -9,6 +9,7 @@ from sqlmodel import Session, SQLModel, create_engine
 
 from blinker.config import get_settings
 from blinker.models import (  # noqa: F401
+    action,
     bug,
     categorization,
     cluster,

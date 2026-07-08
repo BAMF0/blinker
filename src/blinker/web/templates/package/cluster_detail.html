@@ -1,0 +1,146 @@
+{% extends "base.html" %}
+{% block title %}Cluster #{{ cluster.id }} — {{ package }}{% endblock %}
+{% block nav_extra %}<span class="text-gray-400">/</span><a href="/packages/{{ package }}/clusters/{{ cluster.id }}" class="text-sm font-medium text-gray-600 dark:text-gray-300">Cluster #{{ cluster.id }}</a>{% endblock %}
+
+{% block content %}
+<div class="space-y-6">
+  <!-- Header -->
+  <div class="bg-panel-dark dark:bg-panel-dark bg-panel-light rounded  border border-edge-dark dark:border-edge-dark border-edge-light p-5">
+    <div class="flex items-start justify-between">
+      <div>
+        <div class="flex items-center gap-2 mb-2">
+          <span class="text-sm font-medium text-accent">Cluster #{{ cluster.id }}</span>
+          <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-accent/20 text-accent">score {{ cluster.rank_score|round(1) }}</span>
+          {% if cluster.category %}<span class="inline-flex items-center px-2 py-0.5 rounded text-xs bg-gray-100 text-gray-600 dark:bg-gray-700 dark:text-gray-300">{{ cluster.category }}</span>{% endif %}
+          {% if cluster.subcategory %}<span class="text-xs text-gray-500">{{ cluster.subcategory }}</span>{% endif %}
+        </div>
+        <h1 class="text-xl font-bold text-gray-200">{{ cluster.canonical_title or "Untitled" }}</h1>
+        <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">{{ cluster.rank_basis or "" }}</p>
+      </div>
+      <div class="text-right">
+        <p class="text-sm font-medium text-gray-200">{{ cluster.member_count }}</p>
+        <p class="text-xs text-gray-500">members</p>
+      </div>
+    </div>
+  </div>
+
+  <!-- Relationship graph -->
+  {% if graph.nodes|length >= 2 %}
+  <div class="bg-panel-dark dark:bg-panel-dark bg-panel-light rounded  border border-edge-dark dark:border-edge-dark border-edge-light p-5">
+    <h2 class="text-sm font-semibold text-gray-300 mb-3">Cluster Relationship Graph</h2>
+    <div id="cluster-graph" style="height: 300px;"></div>
+  </div>
+  {% endif %}
+
+  <!-- Members -->
+  <div class="bg-panel-dark dark:bg-panel-dark bg-panel-light rounded  border border-edge-dark dark:border-edge-dark border-edge-light overflow-hidden">
+    <div class="px-5 py-3 border-b border-edge-dark dark:border-edge-dark border-edge-light">
+      <h2 class="text-sm font-semibold text-gray-300">Members ({{ cluster.members|length }})</h2>
+    </div>
+    <table class="min-w-full divide-y divide-gray-200 dark:divide-gray-700">
+      <thead class="bg-[#1e1f23]">
+        <tr>
+          <th class="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase">Bug</th>
+          <th class="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase">Source</th>
+          <th class="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase">Status</th>
+          <th class="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase">Severity</th>
+          <th class="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase">Title</th>
+          <th class="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase">Confidence</th>
+        </tr>
+      </thead>
+      <tbody class="divide-y divide-gray-200 dark:divide-gray-700">
+        {% for m in cluster.members|sort(attribute='membership_confidence', reverse=true) %}
+        <tr class="hover:bg-[#1e1f23]
+          {% if m.id == cluster.canonical_bug_id %}bg-accent/10{% endif %}">
+          <td class="px-3 py-2 text-sm">
+            <a href="/packages/{{ package }}/bugs/{{ m.id }}" class="text-accent hover:underline">{{ m.source }}#{{ m.source_id }}</a>
+            {% if m.id == cluster.canonical_bug_id %}<span class="text-xs text-accent ml-1">canonical</span>{% endif %}
+          </td>
+          <td class="px-3 py-2 text-sm">{{ m.source }}</td>
+          <td class="px-3 py-2 text-sm">
+            <span class="inline-flex items-center px-1.5 py-0.5 rounded text-xs
+              {% if m.status == 'open' %}bg-green-700/30 text-green-400
+              {% elif m.status == 'closed' %}bg-gray-700/30 text-gray-400
+              {% else %}bg-yellow-100 text-yellow-800{% endif %}">{{ m.status }}</span>
+          </td>
+          <td class="px-3 py-2 text-sm">{{ m.severity or "—" }}</td>
+          <td class="px-3 py-2 text-sm max-w-md truncate">{{ m.title }}</td>
+          <td class="px-3 py-2 text-sm">
+            {% if m.membership_confidence is not none %}
+            <div class="flex items-center gap-1">
+              <div class="w-16 h-2 bg-gray-200 dark:bg-gray-700 rounded-full overflow-hidden">
+                <div class="h-full bg-brand-500 rounded-full" style="width: {{ (m.membership_confidence * 100)|round }}%"></div>
+              </div>
+              <span class="text-xs text-gray-500">{{ (m.membership_confidence * 100)|round }}%</span>
+            </div>
+            {% else %}—{% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+
+  <!-- Categorization history -->
+  {% if categorizations %}
+  <div class="bg-panel-dark dark:bg-panel-dark bg-panel-light rounded  border border-edge-dark dark:border-edge-dark border-edge-light overflow-hidden">
+    <div class="px-5 py-3 border-b border-edge-dark dark:border-edge-dark border-edge-light">
+      <h2 class="text-sm font-semibold text-gray-300">Categorization History</h2>
+    </div>
+    <table class="min-w-full divide-y divide-gray-200 dark:divide-gray-700">
+      <thead class="bg-[#1e1f23]">
+        <tr>
+          <th class="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase">Category</th>
+          <th class="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase">Subcategory</th>
+          <th class="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase">Confidence</th>
+          <th class="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase">Rationale</th>
+          <th class="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase">Date</th>
+        </tr>
+      </thead>
+      <tbody class="divide-y divide-gray-200 dark:divide-gray-700">
+        {% for c in categorizations %}
+        <tr>
+          <td class="px-3 py-2 text-sm font-medium">{{ c.category }}</td>
+          <td class="px-3 py-2 text-sm">{{ c.subcategory or "—" }}</td>
+          <td class="px-3 py-2 text-sm">{{ (c.confidence * 100)|round }}%</td>
+          <td class="px-3 py-2 text-sm text-gray-500 max-w-xs truncate">{{ c.rationale or "—" }}</td>
+          <td class="px-3 py-2 text-sm text-gray-500">{{ c.created_at[:10] if c.created_at else "—" }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+
+  <!-- Related actions -->
+  {% if actions %}
+  <div class="bg-panel-dark dark:bg-panel-dark bg-panel-light rounded  border border-edge-dark dark:border-edge-dark border-edge-light p-5">
+    <h2 class="text-sm font-semibold text-gray-300 mb-3">Suggested Actions</h2>
+    <div hx-get="/packages/{{ package }}/actions/table?status=pending" hx-trigger="load" hx-swap="innerHTML"></div>
+  </div>
+  {% endif %}
+</div>
+{% endblock %}
+
+{% block scripts %}
+{% if graph.nodes|length >= 2 %}
+<script>
+const graphData = {{ graph | tojson }};
+const nodes = graphData.nodes.map(n => ({
+  id: n.id, label: n.label, title: n.title,
+  color: { background: n.source === 'github' ? '#22c55e' : '#3b82f6', border: n.status === 'closed' ? '#9ca3af' : '#1d4ed8' },
+  borderDashes: n.status === 'closed',
+}));
+const edges = graphData.edges.map(e => ({
+  from: e.from, to: e.to, label: e.label,
+  width: Math.max(1, e.confidence * 4),
+  color: e.duplicate ? { color: '#22c55e' } : { color: '#ef4444' },
+  dashes: !e.duplicate,
+}));
+const container = document.getElementById('cluster-graph');
+const data = { nodes: new vis.DataSet(nodes), edges: new vis.DataSet(edges) };
+const options = { physics: { stabilization: true }, interaction: { hover: true } };
+new vis.Network(container, data, options);
+</script>
+{% endif %}
+{% endblock %}

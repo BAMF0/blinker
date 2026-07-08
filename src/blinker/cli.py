@@ -883,6 +883,380 @@ def _run_clustering(verified: list, scope: str) -> None:
     )
 
 
+# ---------------------------------------------------------------------------
+# Reusable pipeline functions (used by both CLI commands and the web API)
+# ---------------------------------------------------------------------------
+
+
+def _embed_bugs(settings, package, batch_size=32, force=False):
+    """Embed bugs into Qdrant. Reusable by the web API."""
+    from blinker.db import session_scope
+    from blinker.embed.factory import get_embedder
+    from blinker.embed.qdrant_client import QdrantStore
+    from blinker.models.bug import Bug
+    from sqlmodel import select
+
+    embedder = get_embedder(settings)
+    store = QdrantStore(url=settings.qdrant_url, api_key=settings.qdrant_api_key)
+    try:
+        with session_scope() as session:
+            stmt = select(Bug)
+            if package:
+                stmt = stmt.where(Bug.package == package)
+            if not force:
+                stmt = stmt.where(Bug.embedding_id.is_(None))  # type: ignore[arg-type]
+            bugs = list(session.exec(stmt))
+            if not bugs:
+                return 0
+            _ = embedder.embed_text("dimensionality probe")
+            store.ensure_collection(embedder.dim)
+            for i in range(0, len(bugs), batch_size):
+                chunk = bugs[i : i + batch_size]
+                bug_ids = [b.id for b in chunk]  # type: ignore[misc]
+                if bug_ids:
+                    store.delete_by_bug_ids(bug_ids)
+                texts = [b.as_indexable_text() for b in chunk]
+                vectors = embedder.embed_texts(texts)
+                store.upsert_batch(list(zip(chunk, vectors, strict=True)))
+                now = datetime.now(timezone.utc)
+                for b in chunk:
+                    b.embedded_at = now
+                    session.add(b)
+                session.commit()
+        return len(bugs)
+    finally:
+        store.close()
+
+
+def _run_dedup_pipeline(
+    settings, package, scope, source, dry_run,
+    top_k, knn_min_score, batch_size, min_title_similarity,
+    force, llm_workers, qdrant_workers,
+    no_prefilter, no_classifier,
+    run_id,
+):
+    """Run the full dedup pipeline. Reusable by the web API."""
+    from blinker.db import session_scope
+    from blinker.embed.qdrant_client import QdrantStore
+    from blinker.models.dedup_run import DedupRun
+
+    effective_scope, scope_source = _validate_scope_source(scope, source)
+    store = QdrantStore(url=settings.qdrant_url, api_key=settings.qdrant_api_key)
+
+    def _complete_run(status: str, error: str | None = None) -> None:
+        if run_id is None or run_id == 0:
+            return
+        with session_scope() as session:
+            db_run = session.get(DedupRun, run_id)
+            if db_run is not None:
+                db_run.status = status
+                db_run.finished_at = datetime.now(timezone.utc)
+                db_run.error = error
+                session.add(db_run)
+
+    try:
+        candidates, bug_by_id = _run_candidate_gen(
+            settings, store, package, top_k, knn_min_score,
+            effective_scope, scope_source, min_title_similarity, qdrant_workers,
+        )
+        if not candidates:
+            _complete_run("completed")
+            return
+        if dry_run:
+            _complete_run("completed")
+            return
+        if not settings.openrouter_api_key:
+            _complete_run("failed", error="OPENROUTER_API_KEY missing")
+            return
+        prefilter_result = _run_prefilter(
+            candidates, bug_by_id, settings, package,
+            use_classifier=not no_classifier, no_prefilter=no_prefilter,
+        )
+        verified, interrupted = _run_llm_verify(
+            prefilter_result, candidates, bug_by_id, settings,
+            batch_size, llm_workers, force, run_id,
+        )
+        if interrupted:
+            _complete_run("interrupted")
+        else:
+            _complete_run("completed")
+        _run_clustering(verified, effective_scope)
+    except Exception as exc:
+        _complete_run("failed", error=str(exc))
+        raise
+    finally:
+        store.close()
+
+
+def _run_dedup_scan_only(
+    settings, package, scope, source,
+    top_k, knn_min_score, min_title_similarity,
+    qdrant_workers, no_prefilter, no_classifier,
+    run_id,
+):
+    """Run scan-only (CPU candidate generation + prefilter). No LLM, no clustering."""
+    from blinker.db import session_scope
+    from blinker.embed.qdrant_client import QdrantStore
+    from blinker.models.dedup_run import DedupRun
+
+    effective_scope, scope_source = _validate_scope_source(scope, source)
+    store = QdrantStore(url=settings.qdrant_url, api_key=settings.qdrant_api_key)
+
+    def _complete_run(status: str, error: str | None = None) -> None:
+        if run_id is None or run_id == 0:
+            return
+        with session_scope() as session:
+            db_run = session.get(DedupRun, run_id)
+            if db_run is not None:
+                db_run.status = status
+                db_run.finished_at = datetime.now(timezone.utc)
+                db_run.error = error
+                session.add(db_run)
+
+    try:
+        candidates, bug_by_id = _run_candidate_gen(
+            settings, store, package, top_k, knn_min_score,
+            effective_scope, scope_source, min_title_similarity, qdrant_workers,
+        )
+        if not candidates:
+            _complete_run("completed")
+            return
+        _run_prefilter(
+            candidates, bug_by_id, settings, package,
+            use_classifier=not no_classifier, no_prefilter=no_prefilter,
+        )
+        _complete_run("completed")
+    except Exception as exc:
+        _complete_run("failed", error=str(exc))
+        raise
+    finally:
+        store.close()
+
+
+def _run_dedup_audit(
+    settings, package, sample_clusters, sample_rejections,
+    batch_size, llm_workers, fix, run_id,
+):
+    """Run adversarial audit of clusters + rejected pairs. Reusable by the web API."""
+    from blinker.db import session_scope
+    from blinker.dedup.audit_agent import audit_batch, build_audit_agent
+    from blinker.dedup.pair_verdicts import save_verdicts
+    from blinker.dedup.verify_agent import Verdict
+    from blinker.models.bug import Bug
+    from blinker.models.cluster import Cluster, ClusterMembership
+    from blinker.models.dedup_run import DedupRun
+    from blinker.models.pair_verdict import PairVerdict
+    from blinker.models.package_thresholds import PackageThresholds
+    from concurrent.futures import ThreadPoolExecutor, wait as futures_wait
+    from sqlmodel import select
+    import random
+
+    def _complete_run(status: str, error: str | None = None) -> None:
+        if run_id is None or run_id == 0:
+            return
+        with session_scope() as session:
+            db_run = session.get(DedupRun, run_id)
+            if db_run is not None:
+                db_run.status = status
+                db_run.finished_at = datetime.now(timezone.utc)
+                db_run.error = error
+                session.add(db_run)
+
+    try:
+        agent = build_audit_agent(settings)
+
+        # 1. Audit clusters (find false positives)
+        with session_scope() as session:
+            clusters = list(session.exec(
+                select(Cluster).where(Cluster.package == package)
+            ))
+            cluster_ids = [c.id for c in clusters if c.member_count >= 2]
+
+        random.shuffle(cluster_ids)
+        cluster_ids = cluster_ids[:sample_clusters]
+
+        fp_pairs: list[tuple[int, int]] = []
+        tp_count = 0
+        total_audited = 0
+
+        if cluster_ids:
+            raw_pairs: list[tuple[int, int]] = []
+            with session_scope() as session:
+                for cid in cluster_ids:
+                    members = list(session.exec(
+                        select(ClusterMembership).where(ClusterMembership.cluster_id == cid)
+                    ))
+                    cluster_obj = session.get(Cluster, cid)
+                    if not cluster_obj or not members:
+                        continue
+                    canonical_id = cluster_obj.canonical_bug_id
+                    if not canonical_id:
+                        continue
+                    for m in members:
+                        if m.bug_id != canonical_id:
+                            raw_pairs.append((canonical_id, m.bug_id))
+
+            needed_ids = {a for a, _ in raw_pairs} | {b for _, b in raw_pairs}
+            with session_scope() as session:
+                bugs = list(session.exec(select(Bug).where(Bug.id.in_(needed_ids))))  # type: ignore[attr-defined]
+                for b in bugs:
+                    session.refresh(b)
+                    session.expunge(b)
+                bug_lookup = {b.id: b for b in bugs}
+
+            audit_batches = []
+            audit_pair_ids = []
+            for canonical_id, member_id in raw_pairs:
+                c = bug_lookup.get(canonical_id)
+                m = bug_lookup.get(member_id)
+                if c and m:
+                    audit_batches.append((c, m))
+                    audit_pair_ids.append((canonical_id, member_id))
+
+            batches = [
+                (audit_batches[i:i+batch_size], audit_pair_ids[i:i+batch_size])
+                for i in range(0, len(audit_batches), batch_size)
+            ]
+
+            def _audit_cluster_batch(batch_data):
+                bug_pairs, _ = batch_data
+                return audit_batch(agent, bug_pairs, "cluster members grouped as duplicates")
+
+            with ThreadPoolExecutor(max_workers=llm_workers) as executor:
+                futures = {executor.submit(_audit_cluster_batch, b): b for b in batches}
+                pending = set(futures.keys())
+                while pending:
+                    done, pending = futures_wait(pending, return_when="FIRST_COMPLETED")
+                    for future in done:
+                        batch_data = futures[future]
+                        bug_batch, id_batch = batch_data
+                        try:
+                            verdicts = future.result()
+                        except Exception as exc:
+                            log.warning("audit_batch failed: %s", exc)
+                            continue
+                        for (a_id, b_id), verdict in zip(id_batch, verdicts):
+                            total_audited += 1
+                            if verdict.duplicate:
+                                tp_count += 1
+                            else:
+                                fp_pairs.append((a_id, b_id))
+                        with session_scope() as session:
+                            v_list = [
+                                Verdict(duplicate=v.duplicate, confidence=v.confidence,
+                                        reason=f"adversarial audit: {v.reason}")
+                                for v in verdicts
+                            ]
+                            save_verdicts(session, id_batch, v_list,
+                                          {b.id: b for pair in bug_batch for b in pair})
+
+        # 2. Audit rejected pairs (find false negatives)
+        with session_scope() as session:
+            rejected = session.exec(
+                select(PairVerdict).where(PairVerdict.duplicate == False)  # noqa: E712
+            ).all()
+            rejected_ids = [(v.bug_a_id, v.bug_b_id) for v in rejected]
+
+        random.shuffle(rejected_ids)
+        rejected_ids = rejected_ids[:sample_rejections]
+
+        fn_pairs: list[tuple[int, int]] = []
+        tn_count = 0
+
+        if rejected_ids:
+            rej_batches = []
+            rej_ids = []
+            with session_scope() as session:
+                for a_id, b_id in rejected_ids:
+                    ba = session.get(Bug, a_id)
+                    bb = session.get(Bug, b_id)
+                    if ba and bb:
+                        session.refresh(ba)
+                        session.refresh(bb)
+                        session.expunge(ba)
+                        session.expunge(bb)
+                        rej_batches.append((ba, bb))
+                        rej_ids.append((a_id, b_id))
+
+            batches_rej = [
+                (rej_batches[i:i+batch_size], rej_ids[i:i+batch_size])
+                for i in range(0, len(rej_batches), batch_size)
+            ]
+
+            def _audit_rej_batch(batch_data):
+                bug_pairs, _ = batch_data
+                return audit_batch(agent, bug_pairs, "pairs rejected as non-duplicates")
+
+            with ThreadPoolExecutor(max_workers=llm_workers) as executor:
+                futures = {executor.submit(_audit_rej_batch, b): b for b in batches_rej}
+                pending = set(futures.keys())
+                while pending:
+                    done, pending = futures_wait(pending, return_when="FIRST_COMPLETED")
+                    for future in done:
+                        batch_data = futures[future]
+                        bug_batch, id_batch = batch_data
+                        try:
+                            verdicts = future.result()
+                        except Exception as exc:
+                            log.warning("audit_rej failed: %s", exc)
+                            continue
+                        for (a_id, b_id), verdict in zip(id_batch, verdicts):
+                            total_audited += 1
+                            if verdict.duplicate:
+                                fn_pairs.append((a_id, b_id))
+                            else:
+                                tn_count += 1
+                        with session_scope() as session:
+                            v_list = [
+                                Verdict(duplicate=v.duplicate, confidence=v.confidence,
+                                        reason=f"adversarial audit: {v.reason}")
+                                for v in verdicts
+                            ]
+                            save_verdicts(session, id_batch, v_list,
+                                          {b.id: b for pair in bug_batch for b in pair})
+
+        # 3. Remove false positives (if fix)
+        if fix and fp_pairs:
+            with session_scope() as session:
+                for canonical_id, member_id in fp_pairs:
+                    memberships = session.exec(
+                        select(ClusterMembership).where(ClusterMembership.bug_id == member_id)
+                    ).all()
+                    for m in memberships:
+                        session.delete(m)
+                    bug = session.get(Bug, member_id)
+                    if bug:
+                        bug.cluster_id = None
+                        session.add(bug)
+
+        # 4. Compute metrics + adjust thresholds
+        fp_count = len(fp_pairs)
+        fn_count = len(fn_pairs)
+        precision = tp_count / (tp_count + fp_count) if (tp_count + fp_count) > 0 else 1.0
+        recall = tp_count / (tp_count + fn_count) if (tp_count + fn_count) > 0 else 1.0
+        f1 = 2 * precision * recall / (precision + recall) if (precision + recall) > 0 else 0.0
+
+        with session_scope() as session:
+            pt = session.exec(
+                select(PackageThresholds).where(PackageThresholds.package == package)
+            ).first()
+            if pt is None:
+                pt = PackageThresholds(package=package)
+            pt.last_audit_at = datetime.now(timezone.utc)
+            pt.last_audit_precision = precision
+            pt.last_audit_recall = recall
+            pt.last_audit_f1 = f1
+            pt.total_audited = total_audited
+            pt.false_positives_found = fp_count
+            pt.false_negatives_found = fn_count
+            session.add(pt)
+
+        _complete_run("completed")
+    except Exception as exc:
+        _complete_run("failed", error=str(exc))
+        raise
+
+
 @dedup_app.callback(invoke_without_command=True)
 def dedup_callback(
     ctx: typer.Context,
@@ -1741,6 +2115,88 @@ def classify(
     )
 
 
+@app.command(rich_help_panel="Workflow")
+def actions(
+    package: Annotated[str | None, typer.Option("--package", "-p")] = None,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Run rules only; no LLM calls or persistence"),
+    ] = False,
+    force: Annotated[
+        bool,
+        typer.Option("--force", help="Regenerate all actions, ignoring cached content hashes"),
+    ] = False,
+    no_qdrant: Annotated[
+        bool,
+        typer.Option("--no-qdrant", help="Skip cross-cluster merge detection (no Qdrant)"),
+    ] = False,
+) -> None:
+    """Generate suggested actions for a package's clusters.
+
+    Analyzes clusters and bugs to produce actionable recommendations (mark
+    duplicates, forward upstream, close stale, prioritize, request info,
+    split cluster, merge clusters). Uses rules + LLM refinement.
+
+    Requires OPENROUTER_API_KEY unless --dry-run is used.
+    """
+    from blinker.actions.pipeline import generate_actions
+    from blinker.db import init_db
+
+    init_db()
+    settings = get_settings()
+
+    if dry_run:
+        result = generate_actions(settings, package=package, dry_run=True)
+        if not result.candidates:
+            console.print("[dim]No candidate actions found.[/dim]")
+            return
+        table = Table(title=f"Candidate actions ({len(result.candidates)})")
+        table.add_column("type", overflow="fold")
+        table.add_column("priority")
+        table.add_column("cluster", justify="right")
+        table.add_column("rationale", overflow="fold")
+        for a in result.candidates:
+            table.add_row(
+                a.action_type.value,
+                a.priority.value,
+                str(a.cluster_id or "—"),
+                a.rationale,
+            )
+        console.print(table)
+        return
+
+    if not settings.openrouter_api_key:
+        console.print("[red]OPENROUTER_API_KEY is required for action refinement.[/red]")
+        console.print("[dim]Use --dry-run for rule-only output without an API key.[/dim]")
+        raise typer.Exit(code=2)
+
+    qdrant_store = None
+    if not no_qdrant:
+        try:
+            from blinker.embed.qdrant_client import QdrantStore
+
+            qdrant_store = QdrantStore(
+                url=settings.qdrant_url,
+                api_key=settings.qdrant_api_key,
+            )
+        except Exception:
+            log.debug("could not connect to Qdrant for merge detection")
+
+    try:
+        result = generate_actions(
+            settings, package=package, dry_run=False, force=force,
+            qdrant_store=qdrant_store,
+        )
+    finally:
+        if qdrant_store is not None:
+            qdrant_store.close()
+
+    console.print(
+        f"[green]Generated {result.generated} actions[/green] "
+        f"({result.reused} reused, {result.superseded} superseded, {result.errors} errors)."
+    )
+
+
 @app.command(rich_help_panel="Inspect")
 def report(
     package: Annotated[str, typer.Option("--package", "-p")],
@@ -1829,14 +2285,51 @@ def report(
     else:
         console.print("[dim]No clusters yet — run `blinker dedup` and `blinker classify`.[/dim]")
 
+    # Suggested actions table (if any actions exist).
+    with session_scope() as session:
+        from blinker.models.action import ActionStatus, SuggestedAction
+        action_rows = list(
+            session.exec(
+                select(SuggestedAction)
+                .where(SuggestedAction.package == package)
+                .where(SuggestedAction.status == ActionStatus.PENDING)
+                .order_by(SuggestedAction.priority.desc())
+                .limit(top_clusters)
+            )
+        )
+    if action_rows:
+        atable = Table(title=f"Suggested actions  ({len(action_rows)} shown)")
+        atable.add_column("id", justify="right")
+        atable.add_column("type", overflow="fold")
+        atable.add_column("priority")
+        atable.add_column("cluster", justify="right")
+        atable.add_column("rationale", overflow="fold")
+        for a in action_rows:
+            atable.add_row(
+                str(a.id), a.action_type.value, a.priority.value,
+                str(a.cluster_id or "—"), a.rationale,
+            )
+        console.print(atable)
+
 
 @app.command(rich_help_panel="Serve")
 def serve(
     host: Annotated[str, typer.Option("--host")] = "127.0.0.1",
     port: Annotated[int, typer.Option("--port")] = 8000,
 ) -> None:
-    """Run the FastAPI web dashboard."""
-    import uvicorn
+    """Run the FastAPI web dashboard.
+
+    Requires the optional web extras. Install them with:
+      uv sync --extra web
+    """
+    try:
+        import uvicorn  # noqa: F401
+    except ImportError:
+        console.print(
+            "[red]Web extras not installed.[/red] "
+            "Install them with: [cyan]uv sync --extra web[/cyan]"
+        )
+        raise typer.Exit(code=2) from None
 
     from blinker.db import init_db
 

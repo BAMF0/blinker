@@ -1,0 +1,70 @@
+{% extends "base.html" %}
+{% block title %}Runs — {{ package }}{% endblock %}
+{% block tab_runs %}border-accent text-accent{% endblock %}
+
+{% block content %}
+<div class="space-y-3">
+  <h2 class="text-sm font-semibold text-gray-200">Pipeline Runs</h2>
+
+  <div class="bg-panel-dark dark:bg-panel-dark bg-panel-light border border-edge-dark dark:border-edge-dark border-edge-light rounded overflow-hidden">
+    <table class="min-w-full divide-y divide-edge-dark dark:divide-edge-dark divide-edge-light">
+      <thead>
+        <tr class="border-b border-edge-dark dark:border-edge-dark border-edge-light">
+          <th class="px-3 py-2 text-left text-[10px] font-medium text-gray-500 uppercase tracking-wider">ID</th>
+          <th class="px-3 py-2 text-left text-[10px] font-medium text-gray-500 uppercase tracking-wider">Type</th>
+          <th class="px-3 py-2 text-left text-[10px] font-medium text-gray-500 uppercase tracking-wider">Stage</th>
+          <th class="px-3 py-2 text-left text-[10px] font-medium text-gray-500 uppercase tracking-wider">Status</th>
+          <th class="px-3 py-2 text-left text-[10px] font-medium text-gray-500 uppercase tracking-wider">Started</th>
+          <th class="px-3 py-2 text-left text-[10px] font-medium text-gray-500 uppercase tracking-wider">Finished</th>
+          <th class="px-3 py-2 text-left text-[10px] font-medium text-gray-500 uppercase tracking-wider">Counters</th>
+          <th class="px-3 py-2 text-left text-[10px] font-medium text-gray-500 uppercase tracking-wider">Error</th>
+        </tr>
+      </thead>
+      <tbody class="divide-y divide-edge-dark dark:divide-edge-dark divide-edge-light">
+        {% for run in runs %}
+        <tr class="hover:bg-[#1e1f23]">
+          <td class="px-3 py-2 text-xs text-gray-500">{{ run.id }}</td>
+          <td class="px-3 py-2 text-xs">
+            {# Type badge #}
+            {% if run.type == 'fetch' %}<span class="inline-block w-1.5 h-1.5 rounded-full bg-blue-500 mr-1.5"></span><span class="text-gray-300">fetch</span>
+            {% elif run.type == 'dedup' %}<span class="inline-block w-1.5 h-1.5 rounded-full bg-purple-500 mr-1.5"></span><span class="text-gray-300">dedup</span>
+            {% else %}<span class="text-gray-400">{{ run.type }}</span>{% endif %}
+          </td>
+          <td class="px-3 py-2 text-xs">
+            {# Stage badge with color coding #}
+            {% if run.stage %}
+              {% if run.stage == 'scan' %}<span class="text-blue-400">scan</span>
+              {% elif run.stage == 'verify' %}<span class="text-green-400">verify</span>
+              {% elif run.stage == 'full' %}<span class="text-accent">full</span>
+              {% elif run.stage == 'audit' %}<span class="text-yellow-400">audit</span>
+              {% else %}<span class="text-gray-400">{{ run.stage }}</span>{% endif %}
+            {% elif run.scope %}<span class="text-gray-400">{{ run.scope }}</span>
+            {% else %}<span class="text-gray-600">—</span>{% endif %}
+          </td>
+          <td class="px-3 py-2 text-xs">
+            {# Status dot #}
+            {% if run.status == 'completed' %}<span class="inline-block w-1.5 h-1.5 rounded-full bg-green-500 mr-1.5"></span><span class="text-gray-400">completed</span>
+            {% elif run.status == 'running' %}<span class="inline-block w-1.5 h-1.5 rounded-full bg-blue-500 mr-1.5 animate-pulse"></span><span class="text-gray-300">running</span>
+            {% elif run.status == 'failed' %}<span class="inline-block w-1.5 h-1.5 rounded-full bg-red-500 mr-1.5"></span><span class="text-red-400">failed</span>
+            {% elif run.status == 'interrupted' %}<span class="inline-block w-1.5 h-1.5 rounded-full bg-yellow-500 mr-1.5"></span><span class="text-yellow-400">interrupted</span>
+            {% else %}<span class="text-gray-400">{{ run.status }}</span>{% endif %}
+          </td>
+          <td class="px-3 py-2 text-xs text-gray-500">{{ run.started_at[:19] if run.started_at else "—" }}</td>
+          <td class="px-3 py-2 text-xs text-gray-500">{{ run.finished_at[:19] if run.finished_at else (run.started_at and "…" or "—") }}</td>
+          <td class="px-3 py-2 text-xs text-gray-500">
+            {% if run.type == 'fetch' %}
+              {{ run.bugs_fetched or 0 }} fetched, {{ run.bugs_created or 0 }} new
+            {% elif run.type == 'dedup' %}
+              {{ run.candidates_total or 0 }} cand, {{ run.verified_count or 0 }} verified, {{ run.reused_count or 0 }} reused
+            {% else %}—{% endif %}
+          </td>
+          <td class="px-3 py-2 text-xs text-red-400 max-w-xs truncate">{{ run.error or "" }}</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="8" class="px-3 py-6 text-xs text-gray-500 text-center">No runs recorded yet.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}

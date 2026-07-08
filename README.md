@@ -20,7 +20,11 @@ where the most important issues lie.
 5. **Classify & rank** — another agent categorizes each cluster and a
    deterministic heuristic scores it by severity, cluster size, recency, and
    open-bug ratio.
-6. **Serve** — FastAPI dashboard with JSON API and an HTML report.
+6. **Actions** — deterministic rules detect candidate actions (missing
+   duplicate_of links, closed canonical with open members, low-information
+   bodies, etc.), then an LLM agent refines rationales. Actions are persisted
+   with status tracking (pending/dismissed/applied).
+7. **Serve** — FastAPI dashboard with JSON API and an HTML report.
 
 ## Quick start
 
@@ -29,11 +33,13 @@ where the most important issues lie.
 This project uses [`uv`](https://docs.astral.sh/uv/).
 
 ```bash
-uv sync --extra dev --extra local
+uv sync --extra dev --extra local           # CLI + local embeddings + tests
+uv sync --extra dev --extra local --extra web  # also install web dashboard
 ```
 
 - `--extra local` installs `fastembed` for local embedding fallback.
 - `--extra dev` installs pytest and test utilities.
+- `--extra web` installs `fastapi`, `uvicorn`, `jinja2` for the web dashboard (optional — all CLI commands work without it).
 
 ### 2. Configure environment
 
@@ -114,10 +120,15 @@ uv run blinker dedup -p <package> --scope cross --dry-run
 # 4. Categorize and rank clusters
 uv run blinker classify -p <package>
 
-# 5. CLI report
+# 5. Generate suggested actions
+uv run blinker actions -p <package>
+# Preview actions without LLM calls or persistence:
+uv run blinker actions -p <package> --dry-run
+
+# 6. CLI report
 uv run blinker report -p <package>
 
-# 6. Web dashboard
+# 7. Web dashboard
 uv run blinker serve
 ```
 
@@ -125,8 +136,20 @@ Then open:
 
 - Package index: `http://127.0.0.1:8000/`
 - Package dashboard: `http://127.0.0.1:8000/packages/<package>`
+- Bug detail: `http://127.0.0.1:8000/packages/<package>/bugs/<bug_id>`
+- Cluster detail: `http://127.0.0.1:8000/packages/<package>/clusters/<cluster_id>`
+- Pipeline runs: `http://127.0.0.1:8000/packages/<package>/runs`
+- Quality metrics: `http://127.0.0.1:8000/packages/<package>/metrics`
 - API docs: `http://127.0.0.1:8000/docs`
 - Report JSON: `http://127.0.0.1:8000/api/packages/<package>/report`
+
+The dashboard supports the full CLI workflow from the browser:
+- **Fetch, embed, dedup, classify, actions** can all be triggered from the pipeline control panel.
+- Live progress is streamed via SSE (Server-Sent Events).
+- Bug/cluster/action tables support pagination, filtering, and search via HTMX.
+- Charts show bug distribution by source, status, category, and rank score.
+- Cluster detail pages include an interactive relationship graph (vis-network).
+- Suggested actions can be dismissed or marked as applied inline.
 
 ### Incremental sync
 
@@ -160,6 +183,7 @@ Workflow
   embed     Embed bugs into Qdrant. Skips bugs already embedded unless --force.
   dedup     Find duplicate candidates via k-NN (Qdrant) ∪ blocking keys.
   classify  Categorize clusters and assign rank scores.
+  actions   Generate suggested actions for a package's clusters.
 
 Inspect
   bugs      List bugs in the local DB.
@@ -182,6 +206,9 @@ Setup
   similarity gate → LLM verification → Union-Find clustering
 - **Ranking**: deterministic heuristic using severity, cluster size, recency,
   and open-bug ratio
+- **Suggested actions**: hybrid rules + LLM agent → persisted recommendations
+  (mark duplicates, forward upstream, close stale, prioritize, request info,
+  split cluster, merge clusters) with status tracking
 
 ## Tests
 

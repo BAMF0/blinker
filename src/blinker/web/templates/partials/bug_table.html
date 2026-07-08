@@ -1,0 +1,57 @@
+<div id="bug-table-wrapper">
+  <table class="min-w-full divide-y divide-edge-dark dark:divide-edge-dark divide-edge-light">
+    <thead>
+      <tr class="border-b border-edge-dark dark:border-edge-dark border-edge-light">
+        <th class="px-3 py-2 text-left text-[10px] font-medium text-gray-500 uppercase tracking-wider">ID</th>
+        <th class="px-3 py-2 text-left text-[10px] font-medium text-gray-500 uppercase tracking-wider">Source</th>
+        <th class="px-3 py-2 text-left text-[10px] font-medium text-gray-500 uppercase tracking-wider">Status</th>
+        <th class="px-3 py-2 text-left text-[10px] font-medium text-gray-500 uppercase tracking-wider">Severity</th>
+        <th class="px-3 py-2 text-left text-[10px] font-medium text-gray-500 uppercase tracking-wider">Title</th>
+        <th class="px-3 py-2 text-left text-[10px] font-medium text-gray-500 uppercase tracking-wider">Cluster</th>
+      </tr>
+    </thead>
+    <tbody class="divide-y divide-edge-dark dark:divide-edge-dark divide-edge-light">
+      {% for bug in bugs %}
+      <tr class="hover:bg-[#1e1f23]">
+        <td class="px-3 py-2 text-xs">
+          <a href="/packages/{{ package }}/bugs/{{ bug.id }}" class="text-accent hover:underline">{{ bug.id }}</a>
+        </td>
+        <td class="px-3 py-2 text-xs text-gray-400">{{ bug.source }}#{{ bug.source_id }}</td>
+        <td class="px-3 py-2 text-xs">
+          {% if bug.status == 'open' %}<span class="inline-block w-1.5 h-1.5 rounded-full bg-green-500 mr-1.5"></span><span class="text-gray-400">open</span>
+          {% elif bug.status == 'closed' %}<span class="inline-block w-1.5 h-1.5 rounded-full bg-gray-500 mr-1.5"></span><span class="text-gray-500">closed</span>
+          {% else %}<span class="inline-block w-1.5 h-1.5 rounded-full bg-yellow-500 mr-1.5"></span><span class="text-gray-400">unknown</span>{% endif %}
+        </td>
+        <td class="px-3 py-2 text-xs text-gray-400">{{ bug.severity or "—" }}</td>
+        <td class="px-3 py-2 text-xs text-gray-300 max-w-md truncate">{{ bug.title }}</td>
+        <td class="px-3 py-2 text-xs">
+          {% if bug.cluster_id %}
+          <a href="/packages/{{ package }}/clusters/{{ bug.cluster_id }}" class="text-accent hover:underline">{{ bug.cluster_id }}</a>
+          {% else %}<span class="text-gray-600">—</span>{% endif %}
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="6" class="px-3 py-6 text-xs text-gray-500 text-center">No bugs found.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  {% if total_pages > 1 %}
+  <div class="mt-2 px-3 py-2 flex items-center justify-between text-xs border-t border-edge-dark dark:border-edge-dark border-edge-light">
+    <span class="text-gray-500">{{ total }} total</span>
+    <div class="flex gap-1">
+      {% if page > 1 %}
+      <button hx-get="/packages/{{ package }}/bugs/table?page={{ page - 1 }}&per_page={{ per_page }}{% if search %}&search={{ search }}{% endif %}{% if source %}&source={{ source }}{% endif %}{% if status %}&status={{ status }}{% endif %}"
+              hx-target="#bug-table-wrapper" hx-swap="outerHTML"
+              class="px-2 py-1 rounded border border-edge-dark text-gray-400 hover:bg-[#1e1f23]">Prev</button>
+      {% endif %}
+      <span class="px-2 py-1 text-gray-500">{{ page }} / {{ total_pages }}</span>
+      {% if page < total_pages %}
+      <button hx-get="/packages/{{ package }}/bugs/table?page={{ page + 1 }}&per_page={{ per_page }}{% if search %}&search={{ search }}{% endif %}{% if source %}&source={{ source }}{% endif %}{% if status %}&status={{ status }}{% endif %}"
+              hx-target="#bug-table-wrapper" hx-swap="outerHTML"
+              class="px-2 py-1 rounded border border-edge-dark text-gray-400 hover:bg-[#1e1f23]">Next</button>
+      {% endif %}
+    </div>
+  </div>
+  {% endif %}
+</div>

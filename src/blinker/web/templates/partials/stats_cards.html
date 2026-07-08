@@ -1,0 +1,24 @@
+<div id="stats-cards" class="grid grid-cols-2 sm:grid-cols-5 gap-3">
+  <div class="bg-panel-dark dark:bg-panel-dark bg-panel-light border border-edge-dark dark:border-edge-dark border-edge-light rounded p-3">
+    <p class="text-[10px] text-gray-500 uppercase tracking-wider">Total Bugs</p>
+    <p class="mt-1 text-xl font-bold text-gray-200">{{ stats.total_bugs }}</p>
+  </div>
+  <div class="bg-panel-dark dark:bg-panel-dark bg-panel-light border border-edge-dark dark:border-edge-dark border-edge-light rounded p-3">
+    <p class="text-[10px] text-gray-500 uppercase tracking-wider">Open</p>
+    <p class="mt-1 text-xl font-bold text-green-400">{{ stats.open_bugs }}</p>
+  </div>
+  <div class="bg-panel-dark dark:bg-panel-dark bg-panel-light border border-edge-dark dark:border-edge-dark border-edge-light rounded p-3">
+    <p class="text-[10px] text-gray-500 uppercase tracking-wider">Clusters</p>
+    <p class="mt-1 text-xl font-bold text-accent">{{ stats.total_clusters }}</p>
+  </div>
+  <div class="bg-panel-dark dark:bg-panel-dark bg-panel-light border border-edge-dark dark:border-edge-dark border-edge-light rounded p-3">
+    <p class="text-[10px] text-gray-500 uppercase tracking-wider">Actions</p>
+    <p class="mt-1 text-xl font-bold text-yellow-400">{{ stats.pending_actions }}</p>
+  </div>
+  <div class="bg-panel-dark dark:bg-panel-dark bg-panel-light border border-edge-dark dark:border-edge-dark border-edge-light rounded p-3">
+    <p class="text-[10px] text-gray-500 uppercase tracking-wider">Embedded</p>
+    <p class="mt-1 text-xl font-bold text-gray-200">
+      {{ stats.embedded_bugs if stats.embedded_bugs is defined else "—" }}
+    </p>
+  </div>
+</div>

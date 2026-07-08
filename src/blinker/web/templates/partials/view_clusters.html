@@ -1,0 +1,75 @@
+{# Clusters view partial — prominent, full-width grid of cluster cards #}
+<div class="space-y-3">
+  <div class="flex items-center justify-between gap-3 flex-wrap">
+    <h2 class="text-sm font-semibold text-gray-200">Clusters</h2>
+    <div class="flex items-center gap-2">
+      <select id="cluster-cat-filter" hx-get="/packages/{{ package }}/view/clusters" hx-trigger="change" hx-include="this"
+              hx-target="#view-content" hx-swap="innerHTML"
+              class="text-xs px-2 py-1.5 rounded bg-[#0b0b0d] border border-edge-dark text-gray-300">
+        <option value="">All categories</option>
+        {% for cat in categories|default([]) %}
+        <option value="{{ cat }}" {% if selected_category == cat %}selected{% endif %}>{{ cat }}</option>
+        {% endfor %}
+      </select>
+      <select id="cluster-sort" hx-get="/packages/{{ package }}/view/clusters" hx-trigger="change" hx-include="this"
+              hx-target="#view-content" hx-swap="innerHTML"
+              class="text-xs px-2 py-1.5 rounded bg-[#0b0b0d] border border-edge-dark text-gray-300">
+        <option value="rank" {% if sort|default('rank') == 'rank' %}selected{% endif %}>Sort: Rank</option>
+        <option value="members" {% if sort == 'members' %}selected{% endif %}>Sort: Members</option>
+        <option value="recent" {% if sort == 'recent' %}selected{% endif %}>Sort: Recent</option>
+      </select>
+    </div>
+  </div>
+
+  <div id="cluster-grid" class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+    {% for c in clusters %}
+    <a href="/packages/{{ package }}/clusters/{{ c.id }}"
+       class="block bg-panel-dark dark:bg-panel-dark bg-panel-light border border-edge-dark dark:border-edge-dark border-edge-light rounded p-4 hover:border-accent transition-colors">
+      <div class="flex items-start justify-between mb-2">
+        <div class="flex items-center gap-2">
+          {# Rank dot — colored by score #}
+          {% set rank = c.rank_score|default(0)|round(0)|int %}
+          {% if rank >= 70 %}
+          <span class="inline-block w-2 h-2 rounded-full bg-green-500"></span>
+          {% elif rank >= 40 %}
+          <span class="inline-block w-2 h-2 rounded-full bg-yellow-500"></span>
+          {% else %}
+          <span class="inline-block w-2 h-2 rounded-full bg-gray-500"></span>
+          {% endif %}
+          <span class="text-xs font-mono text-gray-500">#{{ c.id }}</span>
+          <span class="text-xs text-gray-500">{{ c.member_count }} members</span>
+        </div>
+        <span class="text-sm font-bold text-gray-300">{{ c.rank_score|default(0)|round(0)|int }}</span>
+      </div>
+      <h3 class="text-sm font-medium text-gray-200 mb-2 line-clamp-2 leading-snug">{{ c.canonical_title or "Untitled" }}</h3>
+      <div class="flex items-center gap-2 mb-2">
+        {% if c.category %}<span class="text-[10px] px-1.5 py-0.5 rounded bg-edge-dark text-gray-400">{{ c.category }}</span>{% endif %}
+        {% if c.subcategory %}<span class="text-[10px] text-gray-500">{{ c.subcategory }}</span>{% endif %}
+      </div>
+      {% if c.members %}
+      <div class="text-[10px] text-gray-500 space-y-0.5">
+        {% for m in c.members[:3] %}
+        <div class="flex items-center gap-1 truncate">
+          {% if m.status == 'open' %}<span class="inline-block w-1.5 h-1.5 rounded-full bg-green-500"></span>
+          {% elif m.status == 'closed' %}<span class="inline-block w-1.5 h-1.5 rounded-full bg-gray-500"></span>
+          {% else %}<span class="inline-block w-1.5 h-1.5 rounded-full bg-yellow-500"></span>{% endif %}
+          <span class="text-gray-500">{{ m.source }}</span>
+          <span class="text-gray-400 truncate">{{ m.title }}</span>
+        </div>
+        {% endfor %}
+        {% if c.members|length > 3 %}<div class="text-gray-600">+{{ c.members|length - 3 }} more</div>{% endif %}
+      </div>
+      {% endif %}
+    </a>
+    {% else %}
+    <div class="col-span-full text-center py-12">
+      <p class="text-sm text-gray-500">No clusters yet.</p>
+      <p class="text-xs text-gray-600 mt-1">Run <code class="text-gray-400">blinker dedup</code> and <code class="text-gray-400">blinker classify</code> to generate clusters.</p>
+    </div>
+    {% endfor %}
+  </div>
+
+  {% if clusters|length > 0 %}
+  <div class="text-xs text-gray-600 text-center">{{ clusters|length }} clusters</div>
+  {% endif %}
+</div>

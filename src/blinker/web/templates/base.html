@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en"
+  :class="{ 'dark': darkMode }"
+  x-data="{ darkMode: localStorage.getItem('darkMode') !== 'false' }"
+  x-init="$watch('darkMode', v => localStorage.setItem('darkMode', v))">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}blinker{% endblock %}</title>
+  <script src="https://cdn.tailwindcss.com?plugins=typography,forms"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: { extend: {
+        colors: {
+          accent: { DEFAULT: '#f4613a', hover: '#e0532f', muted: '#7a2e1c' },
+          canvas: { dark: '#0b0b0d', light: '#f6f7f8' },
+          panel: { dark: '#181b1f', light: '#ffffff' },
+          edge: { dark: '#2a2d32', light: '#e8e8e8' },
+        }
+      }}
+    }
+  </script>
+  <script src="https://unpkg.com/htmx.org@2.0.4"></script>
+  <script src="https://unpkg.com/htmx-ext-sse@2.3.0/sse.js"></script>
+  <script defer src="https://unpkg.com/alpinejs@3.14.8/dist/cdn.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+  <script src="https://unpkg.com/vis-network@9.1.9/standalone/umd/vis-network.min.js"></script>
+  <style>
+    [x-cloak] { display: none !important; }
+    .htmx-indicator { opacity: 0; transition: opacity 200ms ease-in; }
+    .htmx-request .htmx-indicator,
+    .htmx-request.htmx-indicator { opacity: 1; }
+  </style>
+</head>
+<body class="bg-canvas-dark dark:bg-canvas-dark bg-canvas-light text-gray-200 dark:text-gray-200 min-h-screen font-sans antialiased">
+
+  {% set is_dark = true %}
+  <nav class="bg-panel-dark dark:bg-panel-dark bg-panel-light border-b border-edge-dark dark:border-edge-dark border-edge-light">
+    <div class="max-w-screen-2xl mx-auto px-4 sm:px-6 lg:px-8">
+      <div class="flex justify-between h-12">
+        <div class="flex items-center space-x-3">
+          <a href="/" class="text-base font-bold text-accent">blinker</a>
+          {% if package %}
+          <span class="text-gray-600">/</span>
+          <span class="text-sm font-medium text-gray-300 dark:text-gray-300 text-gray-700">{{ package }}</span>
+          {% endif %}
+          {% block nav_extra %}{% endblock %}
+        </div>
+        <div class="flex items-center space-x-2">
+          {% block nav_actions %}{% endblock %}
+          <button @click="darkMode = !darkMode"
+                  class="p-1.5 rounded hover:bg-edge-dark dark:hover:bg-edge-dark hover:bg-gray-100 text-gray-400"
+                  title="Toggle theme">
+            <svg x-show="!darkMode" class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21.752 15.002A9.718 9.718 0 0118 15.75c-5.385 0-9.75-4.365-9.75-9.75 0-1.33.266-2.597.748-3.752A9.753 9.753 0 003 11.25C3 16.635 7.365 21 12.75 21a9.753 9.753 0 009.002-5.998z"/></svg>
+            <svg x-show="darkMode" class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 3v2.25m6.364.386l-1.591 1.591M21 12h-2.25m-.386 6.364l-1.591-1.591M12 18.75V21m-4.773-4.227l-1.591 1.591M5.25 12H3m4.227-4.773L5.636 5.636M15.75 12a3.75 3.75 0 11-7.5 0 3.75 3.75 0 017.5 0z"/></svg>
+          </button>
+          <a href="/docs" class="text-xs text-gray-500 hover:text-accent px-2">API</a>
+        </div>
+      </div>
+    </div>
+  </nav>
+
+  {% if package %}
+  <div class="max-w-screen-2xl mx-auto px-4 sm:px-6 lg:px-8"
+       x-data="{ activeTab: '{{ active_tab|default('overview') }}' }">
+    <div class="flex gap-1 border-b border-edge-dark dark:border-edge-dark border-edge-light overflow-x-auto">
+      <button @click="activeTab='overview'"
+              hx-get="/packages/{{ package }}/view/overview" hx-target="#view-content" hx-push-url="true"
+              :class="activeTab==='overview' ? 'border-accent text-accent' : 'border-transparent text-gray-500 hover:text-gray-300'"
+              class="flex items-center gap-1.5 py-2.5 px-3 text-xs font-medium border-b-2 transition-colors whitespace-nowrap">
+        <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3.75 6A2.25 2.25 0 016 3.75h2.25A2.25 2.25 0 0110.5 6v2.25a2.25 2.25 0 01-2.25 2.25H6a2.25 2.25 0 01-2.25-2.25V6zM3.75 15.75A2.25 2.25 0 016 13.5h2.25a2.25 2.25 0 012.25 2.25V18a2.25 2.25 0 01-2.25 2.25H6A2.25 2.25 0 013.75 18v-2.25zM13.5 6a2.25 2.25 0 012.25-2.25H18A2.25 2.25 0 0120.25 6v2.25A2.25 2.25 0 0118 10.5h-2.25A2.25 2.25 0 0113.5 8.25V6zM13.5 15.75a2.25 2.25 0 012.25-2.25H18a2.25 2.25 0 012.25 2.25V18A2.25 2.25 0 0118 20.25h-2.25A2.25 2.25 0 0113.5 18v-2.25z"/></svg>
+        Overview
+      </button>
+      <button @click="activeTab='bugs'"
+              hx-get="/packages/{{ package }}/view/bugs" hx-target="#view-content" hx-push-url="true"
+              :class="activeTab==='bugs' ? 'border-accent text-accent' : 'border-transparent text-gray-500 hover:text-gray-300'"
+              class="flex items-center gap-1.5 py-2.5 px-3 text-xs font-medium border-b-2 transition-colors whitespace-nowrap">
+        <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 12.75c1.148 0 2.078.082 3.073.491.363.149.746.334 1.027.611.272.268.46.617.595.993.142.393.21.822.21 1.294v.625a2.25 2.25 0 01-2.25 2.25H8.25a2.25 2.25 0 01-2.25-2.25v-.625c0-.472.068-.901.21-1.294.135-.376.323-.725.595-.993.281-.277.664-.462 1.027-.611.995-.409 1.925-.491 3.073-.491zM9 6.75a3 3 0 116 0 3 3 0 01-6 0zM3.75 12h.007v.007H3.75V12zm0 6h.007v.007H3.75V18z"/></svg>
+        Bugs
+      </button>
+      <button @click="activeTab='clusters'"
+              hx-get="/packages/{{ package }}/view/clusters" hx-target="#view-content" hx-push-url="true"
+              :class="activeTab==='clusters' ? 'border-accent text-accent' : 'border-transparent text-gray-500 hover:text-gray-300'"
+              class="flex items-center gap-1.5 py-2.5 px-3 text-xs font-medium border-b-2 transition-colors whitespace-nowrap">
+        <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6.429 9.75L2.25 12l4.179 2.25m0-4.5l5.571 3 5.571-3m-11.142 0L2.25 7.5 12 2.25l9.75 5.25-4.179 2.25m0 0L21.75 12l-4.179 2.25m0 0l4.179 2.25L12 21.75 2.25 16.5l4.179-2.25m11.142 0l-5.571 3-5.571-3"/></svg>
+        Clusters
+      </button>
+      <button @click="activeTab='actions'"
+              hx-get="/packages/{{ package }}/view/actions" hx-target="#view-content" hx-push-url="true"
+              :class="activeTab==='actions' ? 'border-accent text-accent' : 'border-transparent text-gray-500 hover:text-gray-300'"
+              class="flex items-center gap-1.5 py-2.5 px-3 text-xs font-medium border-b-2 transition-colors whitespace-nowrap">
+        <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12h3.75M9 15h3.75M9 18h3.75m3 .021c.397.039.803.064 1.207.064 2.735 0 5.29-1.046 7.224-2.765a.75.75 0 00.238-.525c0-.197-.084-.386-.238-.525A10.39 10.39 0 00114.25 10.5c-.404 0-.803.025-1.207.064m0 0c-.065-.21-.108-.426-.126-.644A3.75 3.75 0 0015 6.347a3.75 3.75 0 00-4.473-3.685m0 0a3.75 3.75 0 00-4.473 3.685c.018.218.061.434.126.644M9 21V9.75M9 6.625c0-.24 0-.473.018-.698M9 6.625c0-.24 0-.473.018-.698M9 6.625V5.25M14.227 6.625V5.25M14.227 6.625c0-.24 0-.473-.018-.698m0 0A3.75 3.75 0 009 2.75c-.667 0-1.291.173-1.834.477m0 0a3.75 3.75 0 00-1.914 3.27c.018.218.061.434.126.644"/></svg>
+        Actions
+      </button>
+      <a href="/packages/{{ package }}/runs"
+         class="flex items-center gap-1.5 py-2.5 px-3 text-xs font-medium border-b-2 border-transparent text-gray-500 hover:text-gray-300 transition-colors whitespace-nowrap {% block tab_runs %}{% endblock %}">
+        <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 6v6h4.5m4.5 0a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>
+        Runs
+      </a>
+      <a href="/packages/{{ package }}/metrics"
+         class="flex items-center gap-1.5 py-2.5 px-3 text-xs font-medium border-b-2 border-transparent text-gray-500 hover:text-gray-300 transition-colors whitespace-nowrap {% block tab_metrics %}{% endblock %}">
+        <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 13.125C3 12.504 3.504 12 4.125 12h2.25c.621 0 1.125.504 1.125 1.125v6.75C7.5 20.496 6.996 21 6.375 21h-2.25A1.125 1.125 0 013 19.875v-6.75zM9.75 8.625c0-.621.504-1.125 1.125-1.125h2.25c.621 0 1.125.504 1.125 1.125v11.25c0 .621-.504 1.125-1.125 1.125h-2.25a1.125 1.125 0 01-1.125-1.125V8.625zM16.5 4.125c0-.621.504-1.125 1.125-1.125h2.25C20.496 3 21 3.504 21 4.125v15.75c0 .621-.504 1.125-1.125 1.125h-2.25a1.125 1.125 0 01-1.125-1.125V4.125z"/></svg>
+        Metrics
+      </a>
+    </div>
+  </div>
+  {% endif %}
+
+  <main class="max-w-screen-2xl mx-auto px-4 sm:px-6 lg:px-8 py-4">
+    {% block content %}{% endblock %}
+  </main>
+
+  <div x-data="{ toasts: [] }"
+       x-init="window.addEventListener('blinker:toast', e => { toasts.push({...e.detail, id: Date.now()}); setTimeout(() => toasts = toasts.filter(t => t.id !== e.detail.id || Date.now()), 4000) })"
+       class="fixed bottom-4 right-4 z-50 space-y-2" x-cloak>
+    <template x-for="t in toasts" :key="t.id">
+      <div :class="t.type === 'error' ? 'bg-red-600' : t.type === 'success' ? 'bg-green-600' : 'bg-accent'"
+           class="text-white px-4 py-2.5 rounded text-sm shadow-lg max-w-sm" x-text="t.msg"></div>
+    </template>
+  </div>
+
+  {% block scripts %}{% endblock %}
+</body>
+</html>

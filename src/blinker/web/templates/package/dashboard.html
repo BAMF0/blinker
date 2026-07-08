@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block title %}blinker — {{ package }}{% endblock %}
+
+{% block content %}
+<div id="view-content"
+     hx-get="/packages/{{ package }}/view/overview"
+     hx-trigger="load"
+     hx-swap="innerHTML">
+  <div class="animate-pulse space-y-4">
+    <div class="grid grid-cols-2 sm:grid-cols-5 gap-3">
+      {% for _ in range(5) %}<div class="bg-panel-dark dark:bg-panel-dark bg-panel-light border border-edge-dark dark:border-edge-dark border-edge-light rounded h-20"></div>{% endfor %}
+    </div>
+    <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
+      <div class="lg:col-span-2 bg-panel-dark dark:bg-panel-dark bg-panel-light border border-edge-dark dark:border-edge-dark border-edge-light rounded h-64"></div>
+      <div class="bg-panel-dark dark:bg-panel-dark bg-panel-light border border-edge-dark dark:border-edge-dark border-edge-light rounded h-64"></div>
+    </div>
+  </div>
+</div>
+{% endblock %}

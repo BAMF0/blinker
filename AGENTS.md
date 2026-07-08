@@ -13,11 +13,18 @@
 
 ## Setup
 ```bash
-uv sync --extra dev --extra local
+uv sync --extra dev --extra local           # CLI + local embeddings + tests
+uv sync --extra dev --extra local --extra web  # also install web dashboard
 cp .env.example .env
 # fill in required credentials (see Environment variables below)
 docker compose up -d qdrant
 ```
+
+The web UI is **entirely optional**. Install the `[web]` extra only if you want the dashboard:
+- `uv sync --extra web` installs `fastapi`, `uvicorn`, `jinja2`.
+- The `serve` command guards against missing extras and prints a helpful message.
+- All CLI commands work without the `[web]` extra.
+- The `[web]` extra is included in `[dev]` for convenience.
 
 ## Running tests
 ```bash
@@ -32,8 +39,9 @@ uv run pytest
    — Or: `uv run blinker dedup -p <package>` (both in sequence)
 5. `uv run blinker dedup audit -p <package> --fix` (adversarial evaluation, optional)
 6. `uv run blinker classify -p <package>`
-7. `uv run blinker report -p <package>`
-8. `uv run blinker serve`
+7. `uv run blinker actions -p <package>` (suggested actions: mark dup, forward upstream, etc.)
+8. `uv run blinker report -p <package>`
+9. `uv run blinker serve`
 
 ## Important constraints and preferences
 - **Never delete `blinker.db`**. Tests use temporary DBs; production data lives in `./blinker.db`.
@@ -60,6 +68,10 @@ uv run pytest
 - `dedup --scope within` only considers unclustered bugs of the requested `--source`, so it never creates duplicate clusters.
 - `dedup --scope cross` uses existing source-specific clusters as representatives; if no source-specific clusters exist yet, it falls back to comparing every unclustered bug across sources.
 - Use `--force` with `dedup` to ignore cached verdicts and re-verify everything.
+- **Actions pipeline** (`blinker actions`) generates suggested actions using a **hybrid approach**: deterministic rules detect candidate situations (missing duplicate_of links, closed canonical with open members, low-information bodies, etc.), then an LLM agent refines rationales and may discard false positives. Actions are **persisted** in `suggested_actions` with status tracking (`pending`/`dismissed`/`applied`). **Suggest-only** — no automated execution on external trackers.
+- **Action types**: `mark_duplicate` (Launchpad missing dup link), `forward_upstream` (cross-source cluster or LP with upstream_repo), `close_stale` (canonical closed, members open), `prioritize` (high-rank, all-open, high-severity), `request_info` (low-information body), `split_cluster` (low avg membership confidence), `merge_clusters` (two clusters' canonicals highly similar in Qdrant).
+- **`blinker actions --dry-run`** runs rules only (no LLM, no persistence, no API key required). Cross-cluster merge detection uses Qdrant k-NN between canonicals; use `--no-qdrant` to skip it.
+- Actions are content-hash invalidated (like `pair_verdicts`): re-runs reuse unchanged actions and mark stale ones as dismissed. Use `--force` to regenerate all.
 
 ## Architecture pointers
 - `src/blinker/sources/launchpad.py` — uses distribution-level source package (`distro.getSourcePackage`). Imports `duplicate_of` links as `Bug.duplicate_of_source_id`.
@@ -76,8 +88,18 @@ uv run pytest
 - `src/blinker/models/package_thresholds.py` — per-package threshold overrides + audit metrics, adjusted by `dedup audit`.
 - `src/blinker/classify/pipeline.py` — classify and rank clusters. Always load cluster IDs and re-fetch the object inside the per-cluster session to avoid `DetachedInstanceError`.
 - `src/blinker/classify/rank.py` — deterministic rank score. Treat naive datetimes as UTC before subtracting.
+- `src/blinker/actions/rules.py` — deterministic rule detectors for 7 action types (mark_duplicate, forward_upstream, close_stale, prioritize, request_info, split_cluster, merge_clusters).
+- `src/blinker/actions/agent.py` — Pydantic-AI agent for refining rule candidates. Mirrors the classify agent wiring.
+- `src/blinker/actions/pipeline.py` — actions orchestrator: rules → LLM refinement → persistence with content-hash invalidation. Mirrors the classify pipeline's per-cluster session pattern.
+- `src/blinker/models/action.py` — `SuggestedAction` table with status tracking and content-hash invalidation.
+- `src/blinker/utils/text.py` — shared apport stripping + traceback extraction (used by both `dedup/prefilter.py` and `actions/rules.py`).
 - `src/blinker/ui.py` — quiet-mode state and Rich progress-bar helpers.
-- `src/blinker/api/main.py` — root `/` is a package index; dashboards live at `/packages/<package>`.
+- `src/blinker/api/main.py` — FastAPI app: JSON API, HTML routes, HTMX partials, SSE streaming. Root `/` is a package index; dashboards at `/packages/<package>`. Bug detail at `/packages/<package>/bugs/<id>`. Cluster detail at `/packages/<package>/clusters/<id>`. Runs at `/packages/<package>/runs`. Metrics at `/packages/<package>/metrics`. Actions API at `/api/packages/{package}/actions`. Workflow triggers at `/api/packages/{package}/{fetch,embed,dedup,classify,actions}`. View partials at `/packages/{package}/view/{overview,bugs,clusters,actions}` (HTMX tab swaps). Add package at `POST /packages/add`.
+- `src/blinker/api/serializers.py` — centralized dict builders for all models (bug_to_dict, cluster_to_dict, action_to_dict, verdict_to_dict, fetch_run_to_dict, dedup_run_to_dict, thresholds_to_dict).
+- `src/blinker/api/runs.py` — background task runner using ThreadPoolExecutor. Tracks active runs via RunRegistry singleton.
+- `src/blinker/web/templates/base.html` — shared layout with Tailwind CSS (Grafana-inspired dark theme), HTMX, Alpine.js, Chart.js, vis-network (all via CDN, no npm build step). Dark mode toggle (defaults to dark, persisted via localStorage). Tab bar with SVG icons (inline Heroicons). HTMX-driven tab switching via `#view-content` swap target.
+- `src/blinker/web/templates/partials/` — HTMX partial templates: `view_overview.html` (stats + charts + pipeline toolbar), `view_bugs.html` (filter bar + search), `view_clusters.html` (prominent cluster grid), `view_actions.html` (action management), `bug_table.html` (paginated table with filter-preserving URLs), `actions_table.html` (inline dismiss/apply), `stats_cards.html`.
+- `src/blinker/cli.py` — `_embed_bugs()`, `_run_dedup_pipeline()`, `_run_dedup_scan_only()`, `_run_dedup_audit()` are reusable functions called by both CLI commands and the web API workflow triggers. The web API routes dedup substages (scan/verify/full/audit) to the appropriate helper.
 
 ## Environment variables
 | Variable | Required | Default | Purpose |
@@ -99,6 +121,10 @@ uv run pytest
 | `DEDUP_CLASSIFIER_MIN_SAMPLES` | no | `50` | Minimum verdicts needed to train the classifier. |
 | `DEDUP_ADAPTIVE_TOP_K_THRESHOLD` | no | `5000` | Bug count above which top_k is reduced. |
 | `DEDUP_ADAPTIVE_TOP_K_VALUE` | no | `8` | top_k value for large packages. |
+| `ACTIONS_MERGE_COSINE_THRESHOLD` | no | `0.90` | Min cosine between canonicals to suggest MERGE_CLUSTERS. |
+| `ACTIONS_PRIORITIZE_MIN_RANK` | no | `70` | Min rank_score for PRIORITIZE action. |
+| `ACTIONS_SPLIT_MIN_CONFIDENCE` | no | `0.7` | Below this avg membership confidence → SPLIT_CLUSTER. |
+| `ACTIONS_INFO_MIN_BODY_CHARS` | no | `200` | Below this (post-apport-strip) → REQUEST_INFO. |
 | `LAUNCHPAD_CONSUMER_KEY` | no | — | Only for private Launchpad projects. |
 | `LAUNCHPAD_ACCESS_TOKEN` | no | — | Only for private Launchpad projects. |
 
@@ -114,6 +140,7 @@ uv run pytest
 - Use `--quiet` (or `-q`) to suppress progress bars and reduce logging.
 - Use `blinker dedup ... --dry-run` to preview candidate pairs without LLM calls.
 - Use `blinker classify ... --dry-run` to list clusters that would be processed.
+- Use `blinker actions --dry-run` to preview candidate actions without LLM calls or persistence.
 - If `dedup` seems to skip pairs you expect to be re-verified, use `--force` to ignore cached verdicts.
 - If you see `DetachedInstanceError`, an ORM object was carried across a `session_scope()` boundary. Fix: pass IDs and reload with `session.get(Model, id)`.
 - If `classify` fails on datetime math, upstream returned a naive `updated_at`. Convert with `.replace(tzinfo=timezone.utc)` before subtraction.
@@ -131,5 +158,5 @@ uv run pytest
 ## Style conventions
 - Use type hints.
 - Keep minimal changes; follow existing patterns.
-- Add or update tests for dedup/classify/API changes.
+- Add or update tests for dedup/classify/actions/API changes.
 - Update `README.md` for user-facing CLI changes.

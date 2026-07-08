@@ -1,0 +1,21 @@
+{# Actions view partial — loaded via HTMX into #view-content #}
+<div class="space-y-3">
+  <div class="flex items-center justify-between gap-3 flex-wrap">
+    <h2 class="text-sm font-semibold text-gray-200">Suggested Actions</h2>
+    <div class="flex items-center gap-2">
+      <select hx-get="/packages/{{ package }}/actions/table" hx-trigger="change" hx-include="this"
+              hx-target="#actions-table-wrapper" hx-swap="outerHTML"
+              class="text-xs px-2 py-1.5 rounded bg-[#0b0b0d] border border-edge-dark text-gray-300">
+        <option value="pending" selected>Pending</option>
+        <option value="applied">Applied</option>
+        <option value="dismissed">Dismissed</option>
+      </select>
+      <a href="/api/packages/{{ package }}/actions" class="text-xs text-accent hover:underline">JSON</a>
+    </div>
+  </div>
+  <div class="bg-panel-dark dark:bg-panel-dark bg-panel-light border border-edge-dark dark:border-edge-dark border-edge-light rounded p-4">
+    <div hx-get="/packages/{{ package }}/actions/table?status=pending" hx-trigger="load" hx-swap="innerHTML">
+      <p class="text-sm text-gray-500 py-4">Loading...</p>
+    </div>
+  </div>
+</div>

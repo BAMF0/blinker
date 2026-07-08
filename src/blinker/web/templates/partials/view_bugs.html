@@ -1,0 +1,43 @@
+{# Bugs view partial — loaded via HTMX into #view-content #}
+<div class="space-y-3" x-data="{ search: '' }">
+
+  <div class="flex items-center justify-between gap-3 flex-wrap">
+    <h2 class="text-sm font-semibold text-gray-200">Bugs</h2>
+    <div class="flex items-center gap-2">
+      {# Source filter #}
+      <select name="source" hx-get="/packages/{{ package }}/bugs/table" hx-trigger="change" hx-include="this"
+              hx-target="#bug-table-wrapper" hx-swap="outerHTML"
+              hx-vals='{"page": 1}'
+              class="text-xs px-2 py-1.5 rounded bg-[#0b0b0d] border border-edge-dark text-gray-300">
+        <option value="">All sources</option>
+        <option value="launchpad">Launchpad</option>
+        <option value="github">GitHub</option>
+      </select>
+      {# Status filter #}
+      <select name="status" hx-get="/packages/{{ package }}/bugs/table" hx-trigger="change" hx-include="this"
+              hx-target="#bug-table-wrapper" hx-swap="outerHTML"
+              hx-vals='{"page": 1}'
+              class="text-xs px-2 py-1.5 rounded bg-[#0b0b0d] border border-edge-dark text-gray-300">
+        <option value="">All statuses</option>
+        <option value="open">Open</option>
+        <option value="closed">Closed</option>
+        <option value="unknown">Unknown</option>
+      </select>
+      {# Search input — HTMX-driven, debounced #}
+      <input type="text" name="search" placeholder="Search..."
+             hx-get="/packages/{{ package }}/bugs/table"
+             hx-trigger="input changed delay:300ms"
+             hx-target="#bug-table-wrapper" hx-swap="outerHTML"
+             hx-include="this"
+             hx-vals='{"page": 1}'
+             class="text-xs px-2 py-1.5 rounded bg-[#0b0b0d] border border-edge-dark text-gray-300 placeholder-gray-600 w-40"
+             x-model="search">
+    </div>
+  </div>
+
+  <div class="bg-panel-dark dark:bg-panel-dark bg-panel-light border border-edge-dark dark:border-edge-dark border-edge-light rounded overflow-hidden">
+    <div hx-get="/packages/{{ package }}/bugs/table?page=1&per_page=25" hx-trigger="load" hx-swap="innerHTML">
+      <div class="px-4 py-8 text-center text-gray-500 text-sm">Loading...</div>
+    </div>
+  </div>
+</div>

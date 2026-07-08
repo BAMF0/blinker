@@ -51,6 +51,12 @@ class Settings(BaseSettings):
     dedup_adaptive_top_k_threshold: int = Field(5000, ge=100)
     dedup_adaptive_top_k_value: int = Field(8, ge=1)
 
+    # Actions pipeline tunables
+    actions_merge_cosine_threshold: float = Field(0.90, ge=0.0, le=1.0)
+    actions_prioritize_min_rank: float = Field(70.0, ge=0.0, le=100.0)
+    actions_split_min_confidence: float = Field(0.7, ge=0.0, le=1.0)
+    actions_info_min_body_chars: int = Field(200, ge=1)
+
     @property
     def sqlite_url(self) -> str:
         return f"sqlite:///{self.sqlite_path.resolve()}"

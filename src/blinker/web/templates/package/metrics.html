@@ -1,0 +1,90 @@
+{% extends "base.html" %}
+{% block title %}Metrics — {{ package }}{% endblock %}
+{% block tab_metrics %}border-brand-500 text-accent{% endblock %}
+
+{% block content %}
+<div class="space-y-6">
+  <h1 class="text-2xl font-bold text-gray-200">Quality Metrics — {{ package }}</h1>
+
+  <!-- Overview stats -->
+  <div class="grid grid-cols-2 sm:grid-cols-4 gap-4">
+    <div class="bg-panel-dark dark:bg-panel-dark bg-panel-light rounded  border border-edge-dark dark:border-edge-dark border-edge-light p-4">
+      <p class="text-xs text-gray-500 uppercase">Total Bugs</p>
+      <p class="mt-1 text-2xl font-bold">{{ metrics.total_bugs }}</p>
+    </div>
+    <div class="bg-panel-dark dark:bg-panel-dark bg-panel-light rounded  border border-edge-dark dark:border-edge-dark border-edge-light p-4">
+      <p class="text-xs text-gray-500 uppercase">Embedded</p>
+      <p class="mt-1 text-2xl font-bold">{{ metrics.embedded_bugs }} ({{ metrics.embedding_coverage|round }}%)</p>
+    </div>
+    <div class="bg-panel-dark dark:bg-panel-dark bg-panel-light rounded  border border-edge-dark dark:border-edge-dark border-edge-light p-4">
+      <p class="text-xs text-gray-500 uppercase">Total Clusters</p>
+      <p class="mt-1 text-2xl font-bold">{{ metrics.total_clusters }}</p>
+    </div>
+    <div class="bg-panel-dark dark:bg-panel-dark bg-panel-light rounded  border border-edge-dark dark:border-edge-dark border-edge-light p-4">
+      <p class="text-xs text-gray-500 uppercase">Total Verdicts</p>
+      <p class="mt-1 text-2xl font-bold">{{ metrics.verdict_stats.total }}</p>
+    </div>
+  </div>
+
+  <!-- Dedup quality -->
+  {% if metrics.thresholds %}
+  <div class="bg-panel-dark dark:bg-panel-dark bg-panel-light rounded  border border-edge-dark dark:border-edge-dark border-edge-light p-5">
+    <h2 class="text-sm font-semibold text-gray-300 mb-4">Dedup Quality (Last Audit)</h2>
+    <div class="grid grid-cols-2 sm:grid-cols-4 gap-4">
+      <div>
+        <p class="text-xs text-gray-500 uppercase">Precision</p>
+        <p class="mt-1 text-xl font-bold text-green-600">{{ (metrics.thresholds.last_audit_precision * 100)|round(1) if metrics.thresholds.last_audit_precision else "—" }}%</p>
+      </div>
+      <div>
+        <p class="text-xs text-gray-500 uppercase">Recall</p>
+        <p class="mt-1 text-xl font-bold text-blue-600">{{ (metrics.thresholds.last_audit_recall * 100)|round(1) if metrics.thresholds.last_audit_recall else "—" }}%</p>
+      </div>
+      <div>
+        <p class="text-xs text-gray-500 uppercase">F1</p>
+        <p class="mt-1 text-xl font-bold text-purple-600">{{ (metrics.thresholds.last_audit_f1 * 100)|round(1) if metrics.thresholds.last_audit_f1 else "—" }}%</p>
+      </div>
+      <div>
+        <p class="text-xs text-gray-500 uppercase">Audited</p>
+        <p class="mt-1 text-xl font-bold">{{ metrics.thresholds.total_audited }}</p>
+        <p class="text-xs text-gray-400">{{ metrics.thresholds.false_positives_found }} FP, {{ metrics.thresholds.false_negatives_found }} FN</p>
+      </div>
+    </div>
+  </div>
+  {% endif %}
+
+  <!-- Cluster stats -->
+  <div class="bg-panel-dark dark:bg-panel-dark bg-panel-light rounded  border border-edge-dark dark:border-edge-dark border-edge-light p-5">
+    <h2 class="text-sm font-semibold text-gray-300 mb-4">Cluster Statistics</h2>
+    <div class="grid grid-cols-2 sm:grid-cols-4 gap-4">
+      <div><p class="text-xs text-gray-500 uppercase">Avg size</p><p class="text-xl font-bold mt-1">{{ metrics.cluster_stats.avg_size }}</p></div>
+      <div><p class="text-xs text-gray-500 uppercase">Max size</p><p class="text-xl font-bold mt-1">{{ metrics.cluster_stats.max_size }}</p></div>
+      <div><p class="text-xs text-gray-500 uppercase">Singletons</p><p class="text-xl font-bold mt-1">{{ metrics.cluster_stats.singletons }}</p></div>
+      <div><p class="text-xs text-gray-500 uppercase">Avg rank</p><p class="text-xl font-bold mt-1">{{ metrics.cluster_stats.avg_rank }}</p></div>
+    </div>
+  </div>
+
+  <!-- Verdict stats -->
+  <div class="bg-panel-dark dark:bg-panel-dark bg-panel-light rounded  border border-edge-dark dark:border-edge-dark border-edge-light p-5">
+    <h2 class="text-sm font-semibold text-gray-300 mb-4">Verdict Statistics</h2>
+    <div class="grid grid-cols-3 gap-4">
+      <div><p class="text-xs text-gray-500 uppercase">Duplicates</p><p class="text-xl font-bold text-green-600 mt-1">{{ metrics.verdict_stats.duplicates }}</p></div>
+      <div><p class="text-xs text-gray-500 uppercase">Non-duplicates</p><p class="text-xl font-bold text-red-500 mt-1">{{ metrics.verdict_stats.non_duplicates }}</p></div>
+      <div><p class="text-xs text-gray-500 uppercase">Total</p><p class="text-xl font-bold mt-1">{{ metrics.verdict_stats.total }}</p></div>
+    </div>
+  </div>
+
+  <!-- Action stats -->
+  <div class="bg-panel-dark dark:bg-panel-dark bg-panel-light rounded  border border-edge-dark dark:border-edge-dark border-edge-light p-5">
+    <h2 class="text-sm font-semibold text-gray-300 mb-4">Action Statistics</h2>
+    <div class="grid grid-cols-2 sm:grid-cols-3 gap-4">
+      <div><p class="text-xs text-gray-500 uppercase">Total</p><p class="text-xl font-bold mt-1">{{ metrics.action_stats.total }}</p></div>
+      <div><p class="text-xs text-gray-500 uppercase">Pending</p><p class="text-xl font-bold text-orange-600 mt-1">{{ metrics.action_stats.pending }}</p></div>
+      <div><p class="text-xs text-gray-500 uppercase">By type</p>
+        {% for type, count in metrics.action_stats.by_type.items() %}
+        <span class="inline-block text-xs bg-gray-100 dark:bg-gray-700 px-2 py-0.5 rounded m-1">{{ type }}: {{ count }}</span>
+        {% endfor %}
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}
