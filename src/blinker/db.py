@@ -15,6 +15,7 @@ from blinker.models import (  # noqa: F401
     dedup_run,
     fetch_run,
     pair_verdict,
+    package_thresholds,
 )
 
 _settings = get_settings()
@@ -48,6 +49,21 @@ def _migrate_db() -> None:
                 conn.exec_driver_sql(
                     "ALTER TABLE bugs ADD COLUMN embedded_at DATETIME"
                 )
+        if "duplicate_of_source_id" not in cols:
+            with _engine.begin() as conn:
+                conn.exec_driver_sql(
+                    "ALTER TABLE bugs ADD COLUMN duplicate_of_source_id VARCHAR"
+                )
+
+    if "dedup_runs" in tables:
+        cols = {c["name"] for c in inspector.get_columns("dedup_runs")}
+        with _engine.begin() as conn:
+            if "scope" not in cols:
+                conn.exec_driver_sql("ALTER TABLE dedup_runs ADD COLUMN scope VARCHAR")
+            if "source" not in cols:
+                conn.exec_driver_sql("ALTER TABLE dedup_runs ADD COLUMN source VARCHAR")
+            if "stage" not in cols:
+                conn.exec_driver_sql("ALTER TABLE dedup_runs ADD COLUMN stage VARCHAR DEFAULT 'full'")
 
 
 def init_db() -> None:

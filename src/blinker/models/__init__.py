@@ -5,6 +5,7 @@ from blinker.models.fetch_run import FetchRun
 from blinker.models.categorization import Categorization
 from blinker.models.dedup_run import DedupRun
 from blinker.models.pair_verdict import PairVerdict
+from blinker.models.package_thresholds import PackageThresholds
 
 __all__ = [
     "Bug",
@@ -14,4 +15,5 @@ __all__ = [
     "Categorization",
     "DedupRun",
     "PairVerdict",
+    "PackageThresholds",
 ]

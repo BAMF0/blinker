@@ -151,3 +151,133 @@ def test_dedup_quiet_suppresses_candidate_table(fake_dedup) -> None:
     # But the run should still complete and cluster.
     assert len(captured) == 1
     assert len(captured[0]) == 1
+
+
+def test_dedup_scope_requires_source_for_within() -> None:
+    result = runner.invoke(app, ["dedup", "-p", "foo", "--scope", "within"])
+    assert result.exit_code != 0
+    assert "--source is required" in result.output
+
+
+def test_dedup_scope_rejects_invalid_source() -> None:
+    result = runner.invoke(
+        app, ["dedup", "-p", "foo", "--scope", "within", "--source", "gitlab"]
+    )
+    assert result.exit_code != 0
+    assert "--source must be" in result.output
+
+
+def test_dedup_scope_passed_to_generate_candidates(fake_dedup, monkeypatch) -> None:
+    captured, verify_batch = fake_dedup
+
+    recorded = {}
+
+    def _capture_generate_candidates(*args, **kwargs):
+        recorded["kwargs"] = kwargs
+        return []
+
+    monkeypatch.setattr("blinker.dedup.candidates.generate_candidates", _capture_generate_candidates)
+
+    result = runner.invoke(
+        app, ["dedup", "-p", "foo", "--scope", "within", "--source", "github"]
+    )
+    assert result.exit_code == 0, result.output
+    assert recorded["kwargs"]["scope"] == "within"
+    assert recorded["kwargs"]["source"] == "github"
+
+
+def test_dedup_auto_accepts_high_score_blocking_pair(fake_dedup, monkeypatch) -> None:
+    """A blocking pair with score >= 0.90 is auto-accepted without an LLM
+    call, with a source-aware reason string."""
+    captured, verify_batch = fake_dedup
+
+    # Override the candidate with a high-scoring blocking pair.
+    high_score_blocking = CandidatePair(a=1, b=2, score=0.95, source="blocking")
+    monkeypatch.setattr(
+        "blinker.dedup.candidates.generate_candidates",
+        lambda *a, **kw: [high_score_blocking],
+    )
+
+    result = runner.invoke(app, ["dedup", "-p", "foo", "--batch-size", "1"])
+    assert result.exit_code == 0, result.output
+    # No LLM call was made — the pair was auto-accepted.
+    assert verify_batch.call_count == 0
+    # The verified pair was passed to cluster_pairs.
+    assert len(captured) == 1
+    assert len(captured[0]) == 1
+    vp = captured[0][0]
+    assert vp.a == 1 and vp.b == 2
+    assert vp.confidence == 0.95
+    assert "lexical" in vp.reason.lower()
+
+
+def test_dedup_auto_accepts_high_score_knn_pair(fake_dedup, monkeypatch) -> None:
+    """A k-NN pair with score >= 0.90 is auto-accepted with the cosine
+    reason string (regression guard for the universal auto-accept change)."""
+    captured, verify_batch = fake_dedup
+
+    high_score_knn = CandidatePair(a=1, b=2, score=0.92, source="knn")
+    monkeypatch.setattr(
+        "blinker.dedup.candidates.generate_candidates",
+        lambda *a, **kw: [high_score_knn],
+    )
+
+    result = runner.invoke(app, ["dedup", "-p", "foo", "--batch-size", "1"])
+    assert result.exit_code == 0, result.output
+    assert verify_batch.call_count == 0
+    assert len(captured) == 1
+    vp = captured[0][0]
+    assert "cosine" in vp.reason.lower()
+
+
+def test_dedup_auto_rejects_low_score_knn_pair(fake_dedup, monkeypatch) -> None:
+    """A k-NN pair with score <= 0.70 is auto-rejected without an LLM call."""
+    captured, verify_batch = fake_dedup
+
+    low_score_knn = CandidatePair(a=1, b=2, score=0.68, source="knn")
+    monkeypatch.setattr(
+        "blinker.dedup.candidates.generate_candidates",
+        lambda *a, **kw: [low_score_knn],
+    )
+
+    result = runner.invoke(app, ["dedup", "-p", "foo", "--batch-size", "1"])
+    assert result.exit_code == 0, result.output
+    # No LLM call — auto-rejected.
+    assert verify_batch.call_count == 0
+    # No verified pairs → cluster_pairs is never called.
+    assert len(captured) == 0
+    assert "No verified duplicates" in result.output
+
+
+def test_dedup_auto_rejects_low_score_blocking_pair(fake_dedup, monkeypatch) -> None:
+    """A blocking pair with score <= 0.70 is also auto-rejected (universal
+    auto-reject, not just k-NN)."""
+    captured, verify_batch = fake_dedup
+
+    low_score_blocking = CandidatePair(a=1, b=2, score=0.65, source="blocking")
+    monkeypatch.setattr(
+        "blinker.dedup.candidates.generate_candidates",
+        lambda *a, **kw: [low_score_blocking],
+    )
+
+    result = runner.invoke(app, ["dedup", "-p", "foo", "--batch-size", "1"])
+    assert result.exit_code == 0, result.output
+    assert verify_batch.call_count == 0
+    assert len(captured) == 0
+    assert "No verified duplicates" in result.output
+
+
+def test_dedup_score_just_above_auto_reject_goes_to_llm(fake_dedup, monkeypatch) -> None:
+    """A pair with score just above 0.70 should go to the LLM (not auto-rejected)."""
+    captured, verify_batch = fake_dedup
+
+    mid_score = CandidatePair(a=1, b=2, score=0.75, source="knn")
+    monkeypatch.setattr(
+        "blinker.dedup.candidates.generate_candidates",
+        lambda *a, **kw: [mid_score],
+    )
+
+    result = runner.invoke(app, ["dedup", "-p", "foo", "--batch-size", "1"])
+    assert result.exit_code == 0, result.output
+    # Should go to the LLM since 0.75 is in (0.70, 0.90).
+    assert verify_batch.call_count == 1

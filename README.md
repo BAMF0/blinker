@@ -84,10 +84,15 @@ uv run blinker fetch -p <package> -r owner/repo --fetch-workers 8 --upsert-batch
 uv run blinker embed -p <package>
 
 # 3. Find and verify duplicates, then cluster them
-uv run blinker dedup -p <package> --cross-source-only
+#    scope can be `all` (default), `cross` (Launchpad ↔ GitHub), or `within`.
+uv run blinker dedup -p <package> --scope cross
+
+# Within a single source (e.g. GitHub-only duplicates)
+uv run blinker dedup -p <package> --scope within --source github
 
 # You can also control thresholds, batching, caching, and concurrency:
-#   --cross-source-only        only compare Launchpad ↔ GitHub (much fewer LLM calls)
+#   --scope cross              only compare Launchpad ↔ GitHub (fewer LLM calls)
+#   --scope within --source X  only compare bugs already inside source X
 #   --min-score 0.70           keep only higher-confidence embedding neighbours
 #   --min-title-similarity 0.1 lexical gate for blocking-only candidates (default 0.10)
 #   --batch-size 20            verify 20 pairs per LLM prompt
@@ -95,13 +100,13 @@ uv run blinker dedup -p <package> --cross-source-only
 #   --qdrant-workers 8         concurrent Qdrant searches (default 4)
 #   --force                    ignore cached verdicts and re-verify everything
 #   --quiet                    suppress progress bars and per-pair output
-uv run blinker dedup -p <package> --cross-source-only --min-score 0.70 --batch-size 20
+uv run blinker dedup -p <package> --scope cross --min-score 0.70 --batch-size 20
 
 # Tighten the lexical gate if you are getting too many blocking candidates.
-uv run blinker dedup -p <package> --cross-source-only --min-title-similarity 0.20
+uv run blinker dedup -p <package> --scope cross --min-title-similarity 0.20
 
 # Preview candidates without calling the LLM
-uv run blinker dedup -p <package> --cross-source-only --dry-run
+uv run blinker dedup -p <package> --scope cross --dry-run
 
 # Dedup is resumable: pair verdicts are cached after every batch. If you press
 # Ctrl+C, you will be asked whether to stop and save progress.

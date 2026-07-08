@@ -27,34 +27,53 @@ uv run pytest
 ## Core CLI workflow
 1. `uv run blinker fetch -p <package> -r owner/repo`
 2. `uv run blinker embed -p <package>`
-3. `uv run blinker dedup -p <package> --cross-source-only --dry-run`
-4. `uv run blinker dedup -p <package> --cross-source-only`
-5. `uv run blinker classify -p <package>`
-6. `uv run blinker report -p <package>`
-7. `uv run blinker serve`
+3. `uv run blinker dedup scan -p <package>` (CPU-only: candidates + pre-filter)
+4. `uv run blinker dedup verify -p <package>` (LLM verification + clustering)
+   — Or: `uv run blinker dedup -p <package>` (both in sequence)
+5. `uv run blinker dedup audit -p <package> --fix` (adversarial evaluation, optional)
+6. `uv run blinker classify -p <package>`
+7. `uv run blinker report -p <package>`
+8. `uv run blinker serve`
 
 ## Important constraints and preferences
 - **Never delete `blinker.db`**. Tests use temporary DBs; production data lives in `./blinker.db`.
-- **Never auto-accept a duplicate without LLM verification** (except the high cosine auto-accept path). The lexical similarity gate only rejects obvious mismatches.
-- **Cross-source-only is opt-in** (`--cross-source-only`), not the default.
+- **Never auto-accept a duplicate without LLM verification** (except the high-score auto-accept path, which applies to both k-NN cosine and blocking lexical scores ≥ 0.90). The lexical similarity gate only rejects obvious mismatches.
+- **Auto-reject is universal**: pairs (k-NN or blocking) with `score ≤ 0.70` are auto-rejected without an LLM call. Only pairs in (0.70, 0.90) go to the LLM (or cache).
+- **`--min-score` is a universal floor**: it applies to the final `CandidatePair.score` for **both** k-NN (cosine) and blocking (lexical Jaccard) pairs, in all scopes (`all`/`cross`/`within`). Blocking-only pairs below this floor are dropped before LLM verification.
+- **Version tokens are preserved atomically** (`18.04`, `2.7.18`) by the shared tokenizer in `blocking.py` so upgrade-path bugs referencing different versions don't collide on blocking keys or score artificially high on lexical similarity.
+- **The `prefix:` blocking key is only emitted for bugs without a package** (e.g. GitHub issues with no package mapping). Packaged bugs use the `pkg:<package>:sig:<hash>` key instead, which is package-scoped and uses 4 tokens, avoiding O(n²) bucket explosions for packages where most titles share the same first two tokens.
+- **Blocking buckets are capped at 50 bugs** (`MAX_BUCKET_SIZE` in `candidates.py`). Buckets larger than this are skipped entirely — they're too coarse to produce useful signal and the O(n²) enumeration wastes CPU.
+- **Cluster-aware skip**: pairs where both bugs are already in the same cluster are skipped during candidate generation, avoiding redundant LLM calls on re-runs.
+- **Adaptive top_k**: for packages with >5000 bugs, `top_k` is automatically reduced from 15 to 8 to prevent candidate explosion.
+- **TF-IDF cosine gate** drops pairs with low lexical specificity (default threshold 0.25) before LLM verification. Uses separate TF-IDF vectorizers for titles, bodies (apport metadata stripped), and extracted tracebacks/errors.
+- **Combined score floor** drops one-metric-wonders (high embedding cosine but low TF-IDF) using `embedding × max(title_tfidf, body_tfidf, traceback_tfidf)` (default 0.20).
+- **ML classifier** (logistic regression, 14 features) auto-trains on historical `pair_verdicts` + Launchpad `duplicate_of` links at the start of each dedup run when ≥50 verdicts exist. No separate training command or model files. Auto-accepts P>0.85, auto-rejects P<0.15.
+- **Adversarial audit** (`dedup audit`) evaluates clusters (finds false positives) and rejected pairs (finds false negatives). Corrected labels are written to `pair_verdicts` and per-package thresholds are adjusted in `package_thresholds`. Use `--fix` to remove false-positive cluster members.
+- **`dedup scan`** is CPU-only (no LLM, no API key required); **`dedup verify`** runs LLM verification + clustering; **`dedup`** (bare) runs both in sequence.
+- **Dedup scopes:** `all` compares every embedded bug (no cluster awareness on first run), `cross` compares across trackers ( Launchpad ↔ GitHub) using source-specific clusters as representatives, and `within` compares only unclustered bugs inside a single `--source`. Use `--scope` instead of the deprecated `--cross-source-only`.
 - Default dedup batch size is **10**.
-- Default `--min-title-similarity` is **0.10**.
+- Default `--min-title-similarity` is **0.30**.
 - Default `--llm-workers` is **2** and `--qdrant-workers` is **4**. Tune down if you hit OpenRouter rate limits; tune up on a fast local Qdrant instance.
 - Default `--fetch-workers` is **4** and `--upsert-batch-size` is **100**. Tune up on a fast connection with plenty of memory, tune down on constrained environments.
 - GitHub fetch is now backed by `httpx` with parallel page fetches; it defaults to **open** issues only, plus a bounded closed catch-up for already-tracked IDs and skips unchanged issues by `updated_at`.
 - `dedup` caches every LLM verdict in the `pair_verdicts` table. Re-runs reuse unchanged pairs and can be interrupted/resumed safely.
+- `dedup --scope within` only considers unclustered bugs of the requested `--source`, so it never creates duplicate clusters.
+- `dedup --scope cross` uses existing source-specific clusters as representatives; if no source-specific clusters exist yet, it falls back to comparing every unclustered bug across sources.
 - Use `--force` with `dedup` to ignore cached verdicts and re-verify everything.
 
 ## Architecture pointers
-- `src/blinker/sources/launchpad.py` — uses distribution-level source package (`distro.getSourcePackage`).
+- `src/blinker/sources/launchpad.py` — uses distribution-level source package (`distro.getSourcePackage`). Imports `duplicate_of` links as `Bug.duplicate_of_source_id`.
 - `src/blinker/sources/github.py` — uses direct `httpx` calls and concurrent page fetches (configurable `fetch_workers`); skips pull requests and unchanged issues.
-- `src/blinker/cli.py` — batch upserts GitHub bugs with configurable `--upsert-batch-size`; skips unchanged upstream issues by comparing `updated_at`.
-- `src/blinker/dedup/candidates.py` — combines Qdrant k-NN and blocking keys.
-- `src/blinker/dedup/blocking.py` — does **not** emit a bare `pkg:<package>` key anymore; only signature/prefix/trace keys.
-- `src/blinker/dedup/similarity.py` — lexical title/body Jaccard gate for blocking pairs.
+- `src/blinker/cli.py` — batch upserts GitHub bugs with configurable `--upsert-batch-size`; skips unchanged upstream issues by comparing `updated_at`. Dedup is a sub-app with `scan`, `verify`, and `audit` subcommands.
+- `src/blinker/dedup/candidates.py` — combines Qdrant k-NN and blocking keys; `--min-score` is a universal floor applied to all pairs. Cluster-aware skip, bucket-size cap (`MAX_BUCKET_SIZE=50`), and adaptive top_k reduce redundant/noisy pairs.
+- `src/blinker/dedup/blocking.py` — does **not** emit a bare `pkg:<package>` key anymore; only signature/prefix/trace keys. The `prefix:` key is only emitted for bugs without a package. Tokenizer preserves version sequences (`18.04`) atomically.
+- `src/blinker/dedup/similarity.py` — lexical title/body Jaccard gate for blocking pairs; shares the version-aware tokenizer from `blocking.py`.
+- `src/blinker/dedup/prefilter.py` — CPU-based ML pre-filter: TfidfGate (title/body/traceback TF-IDF), 14-feature extraction, PairClassifier (logistic regression), apport stripping, traceback extraction.
+- `src/blinker/dedup/audit_agent.py` — adversarial LLM agent for auditing clusters + rejected pairs. Stricter system prompt than verify agent.
 - `src/blinker/dedup/pair_verdicts.py` — load/save cached LLM verdicts keyed by ordered bug-id pairs + content-hash fingerprints.
 - `src/blinker/dedup/clusterer.py` — Union-Find clustering of verified duplicate pairs.
-- `src/blinker/models/dedup_run.py` — tracks each `dedup` invocation (status, counters, timing).
+- `src/blinker/models/dedup_run.py` — tracks each `dedup` invocation (status, counters, timing, stage).
+- `src/blinker/models/package_thresholds.py` — per-package threshold overrides + audit metrics, adjusted by `dedup audit`.
 - `src/blinker/classify/pipeline.py` — classify and rank clusters. Always load cluster IDs and re-fetch the object inside the per-cluster session to avoid `DetachedInstanceError`.
 - `src/blinker/classify/rank.py` — deterministic rank score. Treat naive datetimes as UTC before subtracting.
 - `src/blinker/ui.py` — quiet-mode state and Rich progress-bar helpers.
@@ -64,8 +83,8 @@ uv run pytest
 | Variable | Required | Default | Purpose |
 |---|---|---|---|
 | `GITHUB_TOKEN` | no | — | Higher GitHub rate limits; public repos work without it. |
-| `OPENROUTER_API_KEY` | yes for `dedup`/`classify` | — | LLM verification and categorization. |
-| `OPENROUTER_CHAT_MODEL` | no | `openai/gpt-4o-mini` | Chat model for categorize/verify agents. |
+| `OPENROUTER_API_KEY` | yes for `dedup verify`/`dedup audit`/`classify` | — | LLM verification, audit, and categorization. `dedup scan` does NOT require it. |
+| `OPENROUTER_CHAT_MODEL` | no | `openai/gpt-4o-mini` | Chat model for categorize/verify/audit agents. |
 | `OPENROUTER_EMBEDDING_MODEL` | no | (falls back to local `bge-small-en-v1.5`) | Embedding model; leaving it unset enables local fallback. |
 | `QDRANT_URL` | yes | `http://127.0.0.1:6333` | Vector store endpoint. |
 | `QDRANT_API_KEY` | no | — | For hosted Qdrant. |
@@ -73,6 +92,13 @@ uv run pytest
 | `LOG_LEVEL` | no | `INFO` | Logging level. |
 | `DEDUP_CONFIDENCE_THRESHOLD` | no | `0.7` | Min LLM confidence to merge a pair into a cluster. |
 | `DEDUP_TOP_K` | no | `15` | k-NN neighbors per bug during candidate generation. |
+| `DEDUP_MIN_TFIDF_SIMILARITY` | no | `0.25` | TF-IDF cosine gate threshold (title/body/traceback). |
+| `DEDUP_COMBINED_SCORE_FLOOR` | no | `0.20` | Combined score floor (`emb × max_tfidf`). |
+| `DEDUP_CLASSIFIER_ACCEPT_THRESHOLD` | no | `0.85` | Classifier P(duplicate) above which pairs are auto-accepted. |
+| `DEDUP_CLASSIFIER_REJECT_THRESHOLD` | no | `0.15` | Classifier P(duplicate) below which pairs are auto-rejected. |
+| `DEDUP_CLASSIFIER_MIN_SAMPLES` | no | `50` | Minimum verdicts needed to train the classifier. |
+| `DEDUP_ADAPTIVE_TOP_K_THRESHOLD` | no | `5000` | Bug count above which top_k is reduced. |
+| `DEDUP_ADAPTIVE_TOP_K_VALUE` | no | `8` | top_k value for large packages. |
 | `LAUNCHPAD_CONSUMER_KEY` | no | — | Only for private Launchpad projects. |
 | `LAUNCHPAD_ACCESS_TOKEN` | no | — | Only for private Launchpad projects. |
 

@@ -494,8 +494,398 @@ def embed(
         store.close()
 
 
-@app.command(name="dedup", rich_help_panel="Workflow")
-def dedup_cmd(
+# ---------------------------------------------------------------------------
+# dedup sub-app: scan (CPU-only) → verify (LLM) → audit (adversarial)
+# ---------------------------------------------------------------------------
+
+dedup_app = typer.Typer(
+    name="dedup",
+    help="Find and verify duplicate bugs across Launchpad and GitHub.",
+    no_args_is_help=True,
+)
+app.add_typer(dedup_app, rich_help_panel="Workflow")
+
+
+def _validate_scope_source(scope: str, source: str | None) -> tuple[str, str | None]:
+    effective_scope = scope.lower()
+    if effective_scope not in {"all", "cross", "within"}:
+        console.print("[red]--scope must be one of: all, cross, within[/red]")
+        raise typer.Exit(code=2)
+    if effective_scope == "within" and not source:
+        console.print("[red]--source is required when --scope=within[/red]")
+        raise typer.Exit(code=2)
+    if source and source.lower() not in {"launchpad", "github"}:
+        console.print("[red]--source must be 'launchpad' or 'github'[/red]")
+        raise typer.Exit(code=2)
+    return effective_scope, (source.lower() if source else None)
+
+
+def _run_candidate_gen(
+    settings: Settings,
+    store: "object",
+    package: str | None,
+    top_k: int | None,
+    knn_min_score: float,
+    scope: str,
+    source: str | None,
+    min_title_similarity: float,
+    qdrant_workers: int,
+) -> tuple[list, dict[int, "Bug"]]:
+    """Generate candidates + resolve bug data. Returns (candidates, bug_by_id)."""
+    from blinker.db import session_scope
+    from blinker.dedup.candidates import generate_candidates
+    from blinker.embed.factory import get_embedder
+    from blinker.models.bug import Bug
+    from blinker.ui import make_progress
+    from rich.progress import SpinnerColumn, TextColumn
+    from sqlmodel import select
+
+    embedder = get_embedder(settings)
+    with make_progress(
+        TextColumn("[progress.description]{task.description}"),
+        SpinnerColumn(),
+        transient=True,
+    ) as progress:
+        progress.add_task("Finding candidate pairs", total=None)
+        candidates = generate_candidates(
+            embedder=embedder,
+            store=store,
+            settings=settings,
+            package=package,
+            top_k=top_k,
+            knn_min_score=knn_min_score,
+            scope=scope,
+            source=source,
+            min_title_similarity=min_title_similarity,
+            qdrant_workers=qdrant_workers,
+        )
+
+    if not candidates:
+        return [], {}
+
+    ids = {p.a for p in candidates} | {p.b for p in candidates}
+    with session_scope() as session:
+        rows = list(session.exec(select(Bug).where(Bug.id.in_(ids))))  # type: ignore[attr-defined]
+        for b in rows:
+            session.refresh(b)
+            session.expunge(b)
+    bug_by_id: dict[int, Bug] = {b.id: b for b in rows}  # type: ignore[index]
+    return candidates, bug_by_id
+
+
+def _print_candidate_table(candidates: list, bug_by_id: dict[int, "Bug"]) -> None:
+    from blinker.ui import is_quiet
+    if is_quiet():
+        return
+    table = Table(title=f"Candidate pairs ({len(candidates)})")
+    table.add_column("a", justify="right")
+    table.add_column("src")
+    table.add_column("title_a", overflow="fold")
+    table.add_column("b", justify="right")
+    table.add_column("src")
+    table.add_column("title_b", overflow="fold")
+    table.add_column("score", justify="right")
+    table.add_column("via")
+    for p in candidates:
+        ba = bug_by_id.get(p.a)
+        bb = bug_by_id.get(p.b)
+        table.add_row(
+            str(p.a),
+            f"{ba.source.value}#{ba.source_id}" if ba else "?",
+            ba.title if ba else "?",
+            str(p.b),
+            f"{bb.source.value}#{bb.source_id}" if bb else "?",
+            bb.title if bb else "?",
+            f"{p.score:.3f}",
+            p.source,
+        )
+    console.print(table)
+
+
+def _run_prefilter(
+    candidates: list,
+    bug_by_id: dict[int, "Bug"],
+    settings: Settings,
+    package: str | None,
+    use_classifier: bool = True,
+    no_prefilter: bool = False,
+) -> "object | None":
+    """Run TF-IDF gate + classifier. Returns PrefilterResult or None if disabled."""
+    from blinker.db import session_scope
+    from blinker.dedup.prefilter import prefilter_candidates
+    from blinker.models.package_thresholds import PackageThresholds
+    from sqlmodel import select
+
+    if no_prefilter or not candidates:
+        return None
+
+    pt = None
+    if package:
+        with session_scope() as session:
+            pt = session.exec(
+                select(PackageThresholds).where(PackageThresholds.package == package)
+            ).first()
+
+    with session_scope() as session:
+        result = prefilter_candidates(
+            candidates=candidates,
+            bug_by_id=bug_by_id,
+            settings=settings,
+            session=session,
+            package=package,
+            use_classifier=use_classifier,
+            package_thresholds=pt,
+        )
+
+    console.print(
+        f"[dim]Pre-filter: {result.tfidf_filtered} tfidf-filtered, "
+        f"{result.combined_rejected} combined-rejected, "
+        f"{len(result.auto_accepted)} classifier-accepted, "
+        f"{result.auto_rejected} classifier-rejected, "
+        f"{len(result.candidates)} remaining"
+        f"{' (classifier: ' + str(result.classifier_samples) + ' samples)' if result.classifier_trained else ' (no classifier)'}[/dim]"
+    )
+    return result
+
+
+def _run_llm_verify(
+    prefilter_result: "object | None",
+    candidates: list,
+    bug_by_id: dict[int, "Bug"],
+    settings: Settings,
+    batch_size: int,
+    llm_workers: int,
+    force: bool,
+    run_id: int | None,
+) -> list:
+    """Run auto-accept/reject + cache lookup + LLM batch verification."""
+    from blinker.db import session_scope
+    from blinker.dedup.clusterer import VerifiedPair
+    from blinker.dedup.pair_verdicts import (
+        is_fresh,
+        load_verdicts,
+        save_verdicts,
+        verdict_to_verified_pair,
+    )
+    from blinker.dedup.verify_agent import Verdict, build_batch_agent, verify_batch
+    from blinker.models.dedup_run import DedupRun
+    from blinker.ui import is_quiet, make_progress
+    from concurrent.futures import ThreadPoolExecutor, wait
+    from rich.progress import BarColumn, SpinnerColumn, TaskProgressColumn, TextColumn
+    from rich.prompt import Confirm
+
+    AUTO_ACCEPT_SCORE = 0.90
+    AUTO_REJECT_SCORE = 0.70
+
+    # If prefilter ran, use its output; otherwise use raw candidates
+    if prefilter_result is not None:
+        effective_candidates = prefilter_result.candidates
+        verified = list(prefilter_result.auto_accepted)
+        prefilter_rejected = prefilter_result.auto_rejected
+    else:
+        effective_candidates = candidates
+        verified = []
+        prefilter_rejected = 0
+
+    auto_accepted = len(verified)
+    auto_rejected = 0
+    skipped = 0
+    reused = 0
+
+    def _confirm_interrupt() -> bool:
+        if not sys.stdin.isatty():
+            return True
+        try:
+            return Confirm.ask("Stop and save progress?", default=False)
+        except KeyboardInterrupt:
+            return True
+
+    cached_verdicts: dict[tuple[int, int], "object"] = {}
+    if not force:
+        with session_scope() as session:
+            cached_verdicts = load_verdicts(
+                session, [(p.a, p.b) for p in effective_candidates]
+            )
+
+    llm_candidates: list[tuple[int, int, float]] = []
+    for pair in effective_candidates:
+        ba = bug_by_id.get(pair.a)
+        bb = bug_by_id.get(pair.b)
+        if ba is None or bb is None:
+            skipped += 1
+            continue
+        if pair.score >= AUTO_ACCEPT_SCORE:
+            auto_reason = (
+                "High cosine similarity (auto-accepted)"
+                if pair.source == "knn"
+                else "High lexical similarity (auto-accepted)"
+            )
+            verified.append(
+                VerifiedPair(
+                    a=pair.a,
+                    b=pair.b,
+                    confidence=0.95,
+                    reason=auto_reason,
+                )
+            )
+            auto_accepted += 1
+            continue
+        if pair.score <= AUTO_REJECT_SCORE:
+            auto_rejected += 1
+            continue
+
+        key = (pair.a, pair.b) if pair.a < pair.b else (pair.b, pair.a)
+        verdict = cached_verdicts.get(key)
+        if not force and is_fresh(verdict, ba, bb):
+            vp = verdict_to_verified_pair(verdict)
+            if vp is not None:
+                verified.append(vp)
+            reused += 1
+        else:
+            llm_candidates.append((pair.a, pair.b, pair.score))
+
+    console.print(
+        f"\n[bold]Verifying {len(llm_candidates)} pairs via LLM[/bold] "
+        f"({auto_accepted} auto-accepted, {auto_rejected + prefilter_rejected} auto-rejected, "
+        f"{reused} reused, batch_size={batch_size}, llm_workers={llm_workers})..."
+    )
+
+    new_verified_count = 0
+    interrupted = False
+    first_interrupt = False
+
+    def _verify_batch(batch: list[tuple[int, int, float]]) -> list[Verdict]:
+        local_agent = build_batch_agent(settings)
+        bug_pairs: list[tuple[Bug, Bug]] = [
+            (bug_by_id[a], bug_by_id[b]) for a, b, _ in batch
+        ]
+        return verify_batch(local_agent, bug_pairs)
+
+    batches = [
+        llm_candidates[i : i + batch_size]
+        for i in range(0, len(llm_candidates), batch_size)
+    ]
+
+    with make_progress(
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        TaskProgressColumn(),
+        TextColumn("({task.completed}/{task.total})"),
+        transient=True,
+    ) as progress:
+        task = progress.add_task("Verifying pairs", total=len(llm_candidates))
+
+        with ThreadPoolExecutor(max_workers=llm_workers) as executor:
+            future_to_batch = {executor.submit(_verify_batch, b): b for b in batches}
+            pending = set(future_to_batch.keys())
+            while pending and not interrupted:
+                try:
+                    done, pending = wait(pending, return_when="FIRST_COMPLETED")
+                except KeyboardInterrupt:
+                    if not first_interrupt and not _confirm_interrupt():
+                        first_interrupt = True
+                        continue
+                    interrupted = True
+                    for f in pending:
+                        f.cancel()
+                    break
+
+                for future in done:
+                    batch = future_to_batch[future]
+                    try:
+                        verdicts = future.result()
+                    except Exception as exc:
+                        log.warning("verify_batch failed: %s", exc)
+                        skipped += len(batch)
+                        progress.update(task, advance=len(batch))
+                        continue
+
+                    if not is_quiet():
+                        for (a, b, _score), verdict in zip(batch, verdicts, strict=True):
+                            tag = "DUP" if verdict.duplicate else "no"
+                            console.print(
+                                f"  #{a}↔#{b} {tag} "
+                                f"conf={verdict.confidence:.2f} — {verdict.reason[:80]}"
+                            )
+
+                    for (a, b, _score), verdict in zip(batch, verdicts, strict=True):
+                        if (
+                            verdict.duplicate
+                            and verdict.confidence >= settings.dedup_confidence_threshold
+                        ):
+                            verified.append(
+                                VerifiedPair(
+                                    a=a,
+                                    b=b,
+                                    confidence=verdict.confidence,
+                                    reason=verdict.reason,
+                                )
+                            )
+
+                    with session_scope() as session:
+                        save_verdicts(
+                            session,
+                            [(a, b) for a, b, _ in batch],
+                            verdicts,
+                            bug_by_id,
+                        )
+                        new_verified_count += len(batch)
+                        if run_id is not None:
+                            db_run = session.get(DedupRun, run_id)
+                            if db_run is not None:
+                                db_run.candidates_total = len(candidates)
+                                db_run.verified_count = new_verified_count
+                                db_run.reused_count = reused
+                                session.add(db_run)
+
+                    progress.update(task, advance=len(batch))
+
+    if interrupted:
+        console.print(
+            "\n[yellow]Interrupted. Saving verified duplicates found so far...[/yellow]"
+        )
+
+    console.print(
+        f"\nVerified: {len(verified)} duplicates, "
+        f"{auto_rejected + prefilter_rejected} auto-rejected, {skipped} skipped/errored, "
+        f"{reused} reused."
+    )
+
+    return verified, interrupted
+
+
+def _run_clustering(verified: list, scope: str) -> None:
+    from blinker.dedup.clusterer import (
+        cluster_pairs,
+        expand_verified_pairs_for_source_clusters,
+    )
+    from blinker.ui import make_progress
+    from rich.progress import SpinnerColumn, TextColumn
+
+    if not verified:
+        console.print("[yellow]No verified duplicates to cluster.[/yellow]")
+        return
+
+    with make_progress(
+        TextColumn("[progress.description]{task.description}"),
+        SpinnerColumn(),
+        transient=True,
+    ) as progress:
+        progress.add_task("Clustering duplicates", total=None)
+        if scope in ("cross", "all"):
+            verified = expand_verified_pairs_for_source_clusters(verified)
+        result = cluster_pairs(verified)
+
+    console.print(
+        f"[green]Clustering done:[/green] "
+        f"{result.clusters_created} created, {result.clusters_updated} updated, "
+        f"{result.bugs_assigned} bugs assigned, {result.total_clusters} total clusters."
+    )
+
+
+@dedup_app.callback(invoke_without_command=True)
+def dedup_callback(
+    ctx: typer.Context,
     package: Annotated[str | None, typer.Option("--package", "-p")] = None,
     dry_run: Annotated[
         bool,
@@ -504,15 +894,22 @@ def dedup_cmd(
     top_k: Annotated[int | None, typer.Option("--top-k")] = None,
     knn_min_score: Annotated[
         float,
-        typer.Option("--min-score", help="Min cosine to keep a k-NN candidate"),
+        typer.Option("--min-score", help="Min score to keep a candidate (universal floor)"),
     ] = 0.65,
-    cross_source_only: Annotated[
-        bool,
+    scope: Annotated[
+        str,
         typer.Option(
-            "--cross-source-only",
-            help="Only compare bugs from different trackers (e.g. Launchpad ↔ GitHub)",
+            "--scope",
+            help="all: every bug; cross: only across trackers; within: only inside one tracker",
         ),
-    ] = False,
+    ] = "all",
+    source: Annotated[
+        str | None,
+        typer.Option(
+            "--source",
+            help="Source to scope to (launchpad/github); required when --scope=within",
+        ),
+    ] = None,
     batch_size: Annotated[
         int,
         typer.Option("--batch-size", help="Number of pairs per LLM call"),
@@ -523,7 +920,7 @@ def dedup_cmd(
             "--min-title-similarity",
             help="Minimum lexical title/body similarity for blocking-only candidates",
         ),
-    ] = 0.10,
+    ] = 0.30,
     force: Annotated[
         bool,
         typer.Option("--force", help="Ignore cached verdicts and re-verify all pairs"),
@@ -536,45 +933,35 @@ def dedup_cmd(
         int,
         typer.Option("--qdrant-workers", help="Concurrent Qdrant retrieve/search calls"),
     ] = 4,
+    no_prefilter: Annotated[
+        bool,
+        typer.Option("--no-prefilter", help="Disable TF-IDF gate + classifier"),
+    ] = False,
+    no_classifier: Annotated[
+        bool,
+        typer.Option("--no-classifier", help="Use TF-IDF gate only, skip ML classifier"),
+    ] = False,
 ) -> None:
-    """Find duplicate candidates via k-NN (Qdrant) ∪ blocking keys.
-
-    By default this runs the LLM verify agent on each candidate pair, then
-    clusters verified duplicates via Union-Find and persists them to SQLite.
+    """Find duplicate candidates via k-NN + blocking keys, verify with LLM, and cluster.
 
     Pair verdicts are cached so interrupted runs can be resumed and unchanged
     pairs are not re-verified on subsequent runs.
 
     Use --dry-run to preview candidate pairs without calling the LLM or
-    writing clusters.
+    writing clusters. For CPU-only pre-filtering, use ``dedup scan``.
     """
+    if ctx.invoked_subcommand is not None:
+        return
+
     from blinker.db import init_db, session_scope
-    from blinker.dedup.candidates import generate_candidates
-    from blinker.dedup.clusterer import VerifiedPair, cluster_pairs
-    from blinker.dedup.pair_verdicts import (
-        is_fresh,
-        load_verdicts,
-        save_verdicts,
-        verdict_to_verified_pair,
-    )
-    from blinker.dedup.verify_agent import Verdict, build_batch_agent, verify_batch
-    from blinker.embed.factory import get_embedder
     from blinker.embed.qdrant_client import QdrantStore
-    from blinker.models.bug import Bug
     from blinker.models.dedup_run import DedupRun
-    from blinker.ui import is_quiet, make_progress
-    from concurrent.futures import ThreadPoolExecutor, wait
-    from rich.progress import BarColumn, SpinnerColumn, TaskProgressColumn, TextColumn
-    from rich.prompt import Confirm
-    from sqlmodel import select
 
     init_db()
     settings = get_settings()
-    embedder = get_embedder(settings)
-    store = QdrantStore(
-        url=settings.qdrant_url,
-        api_key=settings.qdrant_api_key,
-    )
+    effective_scope, scope_source = _validate_scope_source(scope, source)
+
+    store = QdrantStore(url=settings.qdrant_url, api_key=settings.qdrant_api_key)
     run_id: int | None = None
 
     def _complete_run(status: str, error: str | None = None) -> None:
@@ -588,290 +975,641 @@ def dedup_cmd(
                 db_run.error = error
                 session.add(db_run)
 
-    def _confirm_interrupt() -> bool:
-        """Ask the user whether to stop and save progress."""
-        if not sys.stdin.isatty():
-            return True
-        try:
-            return Confirm.ask("Stop and save progress?", default=False)
-        except KeyboardInterrupt:
-            return True
-
     try:
         with session_scope() as session:
-            run = DedupRun(package=package, status="running")
+            run = DedupRun(
+                package=package,
+                scope=effective_scope,
+                source=scope_source,
+                status="running",
+                stage="full",
+            )
             session.add(run)
             session.flush()
             run_id = run.id
 
-        with make_progress(
-            TextColumn("[progress.description]{task.description}"),
-            SpinnerColumn(),
-            transient=True,
-        ) as progress:
-            progress.add_task("Finding candidate pairs", total=None)
-            candidates = generate_candidates(
-                embedder=embedder,
-                store=store,
-                settings=settings,
-                package=package,
-                top_k=top_k,
-                knn_min_score=knn_min_score,
-                cross_source_only=cross_source_only,
-                min_title_similarity=min_title_similarity,
-                qdrant_workers=qdrant_workers,
-            )
+        candidates, bug_by_id = _run_candidate_gen(
+            settings, store, package, top_k, knn_min_score,
+            effective_scope, scope_source, min_title_similarity, qdrant_workers,
+        )
 
         if not candidates:
             console.print("[yellow]No candidate pairs found.[/yellow]")
             _complete_run("completed")
             return
 
-        # Resolve bug data for display + LLM verification.
-        ids = {p.a for p in candidates} | {p.b for p in candidates}
-        with session_scope() as session:
-            rows = list(session.exec(select(Bug).where(Bug.id.in_(ids))))  # type: ignore[attr-defined]
-            # Eagerly load all attributes then expunge so objects survive
-            # outside the session (needed for both display and verify_batch).
-            for b in rows:
-                session.refresh(b)
-                session.expunge(b)
-            bug_by_id: dict[int, Bug] = {b.id: b for b in rows}  # type: ignore[index]
-
-        # Print candidate table (unless --quiet; always show in --dry-run).
-        if not is_quiet() or dry_run:
-            table = Table(title=f"Candidate pairs ({len(candidates)})")
-            table.add_column("a", justify="right")
-            table.add_column("src")
-            table.add_column("title_a", overflow="fold")
-            table.add_column("b", justify="right")
-            table.add_column("src")
-            table.add_column("title_b", overflow="fold")
-            table.add_column("score", justify="right")
-            table.add_column("via")
-            for p in candidates:
-                ba = bug_by_id.get(p.a)
-                bb = bug_by_id.get(p.b)
-                table.add_row(
-                    str(p.a),
-                    f"{ba.source.value}#{ba.source_id}" if ba else "?",
-                    ba.title if ba else "?",
-                    str(p.b),
-                    f"{bb.source.value}#{bb.source_id}" if bb else "?",
-                    bb.title if bb else "?",
-                    f"{p.score:.3f}",
-                    p.source,
-                )
-            console.print(table)
+        _print_candidate_table(candidates, bug_by_id)
 
         if dry_run:
             _complete_run("completed")
-            console.print(
-                "[dim]--dry-run: skipping LLM verification + clustering.[/dim]"
-            )
+            console.print("[dim]--dry-run: skipping LLM verification + clustering.[/dim]")
             return
 
-        # --- LLM verify + Union-Find clustering ---
         if not settings.openrouter_api_key:
             _complete_run("failed", error="OPENROUTER_API_KEY missing")
             console.print(
                 "[red]OPENROUTER_API_KEY is required for LLM verification. "
-                "Set it in .env or use --dry-run.[/red]"
+                "Set it in .env or use --dry-run or dedup scan.[/red]"
             )
             raise typer.Exit(code=2)
 
-        AUTO_ACCEPT_SCORE = 0.90
-        AUTO_REJECT_SCORE = 0.60
-
-        verified: list[VerifiedPair] = []
-        auto_accepted = 0
-        auto_rejected = 0
-        skipped = 0
-        reused = 0
-
-        # 1. Short-circuit obvious cases from k-NN score and load cached verdicts.
-        cached_verdicts: dict[tuple[int, int], "PairVerdict"] = {}
-        if not force:
-            with session_scope() as session:
-                cached_verdicts = load_verdicts(
-                    session, [(p.a, p.b) for p in candidates]
-                )
-
-        llm_candidates: list[tuple[int, int, float]] = []
-        for pair in candidates:
-            ba = bug_by_id.get(pair.a)
-            bb = bug_by_id.get(pair.b)
-            if ba is None or bb is None:
-                skipped += 1
-                continue
-            if pair.source == "knn" and pair.score >= AUTO_ACCEPT_SCORE:
-                verified.append(
-                    VerifiedPair(
-                        a=pair.a,
-                        b=pair.b,
-                        confidence=0.95,
-                        reason="High cosine similarity (auto-accepted)",
-                    )
-                )
-                auto_accepted += 1
-                continue
-            if pair.source == "knn" and pair.score <= AUTO_REJECT_SCORE:
-                auto_rejected += 1
-                continue
-
-            key = (pair.a, pair.b) if pair.a < pair.b else (pair.b, pair.a)
-            verdict = cached_verdicts.get(key)
-            if not force and is_fresh(verdict, ba, bb):
-                vp = verdict_to_verified_pair(verdict)
-                if vp is not None:
-                    verified.append(vp)
-                reused += 1
-            else:
-                llm_candidates.append((pair.a, pair.b, pair.score))
-
-        console.print(
-            f"\n[bold]Verifying {len(llm_candidates)} pairs via LLM[/bold] "
-            f"({auto_accepted} auto-accepted, {auto_rejected} auto-rejected, "
-            f"{reused} reused, batch_size={batch_size}, llm_workers={llm_workers})..."
+        prefilter_result = _run_prefilter(
+            candidates, bug_by_id, settings, package,
+            use_classifier=not no_classifier, no_prefilter=no_prefilter,
         )
-
-        # 2. Batch-verify the remaining candidates in parallel.
-        new_verified_count = 0
-        interrupted = False
-        first_interrupt = False
-
-        def _verify_batch(batch: list[tuple[int, int, float]]) -> list[Verdict]:
-            """Worker: build a fresh agent and verify one batch."""
-            local_agent = build_batch_agent(settings)
-            bug_pairs: list[tuple[Bug, Bug]] = [
-                (bug_by_id[a], bug_by_id[b]) for a, b, _ in batch
-            ]
-            return verify_batch(local_agent, bug_pairs)
-
-        batches = [
-            llm_candidates[i : i + batch_size]
-            for i in range(0, len(llm_candidates), batch_size)
-        ]
-
-        with make_progress(
-            TextColumn("[progress.description]{task.description}"),
-            BarColumn(),
-            TaskProgressColumn(),
-            TextColumn("({task.completed}/{task.total})"),
-            transient=True,
-        ) as progress:
-            task = progress.add_task("Verifying pairs", total=len(llm_candidates))
-
-            with ThreadPoolExecutor(max_workers=llm_workers) as executor:
-                future_to_batch = {executor.submit(_verify_batch, b): b for b in batches}
-                pending = set(future_to_batch.keys())
-                while pending and not interrupted:
-                    try:
-                        done, pending = wait(pending, return_when="FIRST_COMPLETED")
-                    except KeyboardInterrupt:
-                        if not first_interrupt and not _confirm_interrupt():
-                            first_interrupt = True
-                            continue
-                        interrupted = True
-                        for f in pending:
-                            f.cancel()
-                        break
-
-                    for future in done:
-                        batch = future_to_batch[future]
-                        try:
-                            verdicts = future.result()
-                        except Exception as exc:
-                            log.warning("verify_batch failed: %s", exc)
-                            skipped += len(batch)
-                            progress.update(task, advance=len(batch))
-                            continue
-
-                        if not is_quiet():
-                            for (a, b, _score), verdict in zip(batch, verdicts, strict=True):
-                                tag = "DUP" if verdict.duplicate else "no"
-                                console.print(
-                                    f"  #{a}↔#{b} {tag} "
-                                    f"conf={verdict.confidence:.2f} — {verdict.reason[:80]}"
-                                )
-
-                        for (a, b, _score), verdict in zip(batch, verdicts, strict=True):
-                            if (
-                                verdict.duplicate
-                                and verdict.confidence >= settings.dedup_confidence_threshold
-                            ):
-                                verified.append(
-                                    VerifiedPair(
-                                        a=a,
-                                        b=b,
-                                        confidence=verdict.confidence,
-                                        reason=verdict.reason,
-                                    )
-                                )
-
-                        # Persist this batch's verdicts and update the run record
-                        # so an interrupt does not lose progress.
-                        with session_scope() as session:
-                            save_verdicts(
-                                session,
-                                [(a, b) for a, b, _ in batch],
-                                verdicts,
-                                bug_by_id,
-                            )
-                            new_verified_count += len(batch)
-                            db_run = session.get(DedupRun, run_id)
-                            if db_run is not None:
-                                db_run.candidates_total = len(candidates)
-                                db_run.verified_count = new_verified_count
-                                db_run.reused_count = reused
-                                session.add(db_run)
-
-                        progress.update(task, advance=len(batch))
+        verified, interrupted = _run_llm_verify(
+            prefilter_result, candidates, bug_by_id, settings,
+            batch_size, llm_workers, force, run_id,
+        )
 
         if interrupted:
             _complete_run("interrupted")
-            console.print(
-                "\n[yellow]Interrupted. Saving verified duplicates found so far...[/yellow]"
-            )
         else:
             _complete_run("completed")
 
-        console.print(
-            f"\nVerified: {len(verified)} duplicates, "
-            f"{auto_rejected} auto-rejected, {skipped} skipped/errored, "
-            f"{reused} reused."
-        )
-
-        if not verified:
-            console.print("[yellow]No verified duplicates to cluster.[/yellow]")
-            return
-
-        with make_progress(
-            TextColumn("[progress.description]{task.description}"),
-            SpinnerColumn(),
-            transient=True,
-        ) as progress:
-            progress.add_task("Clustering duplicates", total=None)
-            result = cluster_pairs(verified)
-
-        console.print(
-            f"[green]Clustering done:[/green] "
-            f"{result.clusters_created} created, {result.clusters_updated} updated, "
-            f"{result.bugs_assigned} bugs assigned, {result.total_clusters} total clusters."
-        )
+        _run_clustering(verified, effective_scope)
     except KeyboardInterrupt:
-        if run_id is not None and _confirm_interrupt():
+        if run_id is not None:
             _complete_run("interrupted")
-            if verified:
-                console.print(
-                    "\n[yellow]Interrupted. Saving verified duplicates found so far...[/yellow]"
-                )
-                cluster_pairs(verified)
-            console.print("[yellow]Progress saved.[/yellow]")
+            console.print("[yellow]Interrupted.[/yellow]")
             raise typer.Exit(code=0)
-        raise
     finally:
         store.close()
+
+
+@dedup_app.command(name="scan")
+def dedup_scan(
+    package: Annotated[str | None, typer.Option("--package", "-p")] = None,
+    top_k: Annotated[int | None, typer.Option("--top-k")] = None,
+    knn_min_score: Annotated[
+        float,
+        typer.Option("--min-score", help="Min score to keep a candidate (universal floor)"),
+    ] = 0.65,
+    scope: Annotated[
+        str,
+        typer.Option("--scope", help="all/cross/within"),
+    ] = "all",
+    source: Annotated[str | None, typer.Option("--source")] = None,
+    min_title_similarity: Annotated[
+        float, typer.Option("--min-title-similarity")
+    ] = 0.30,
+    qdrant_workers: Annotated[
+        int, typer.Option("--qdrant-workers")
+    ] = 4,
+    no_prefilter: Annotated[
+        bool, typer.Option("--no-prefilter", help="Disable TF-IDF gate + classifier")
+    ] = False,
+    no_classifier: Annotated[
+        bool, typer.Option("--no-classifier", help="TF-IDF gate only, skip classifier")
+    ] = False,
+) -> None:
+    """CPU-only candidate generation + pre-filter. No LLM, no clustering.
+
+    Generates candidate pairs (k-NN + blocking), applies the TF-IDF gate and
+    optional ML classifier, and prints the summary. Does not require
+    OPENROUTER_API_KEY.
+    """
+    from blinker.db import init_db, session_scope
+    from blinker.embed.qdrant_client import QdrantStore
+    from blinker.models.dedup_run import DedupRun
+
+    init_db()
+    settings = get_settings()
+    effective_scope, scope_source = _validate_scope_source(scope, source)
+
+    store = QdrantStore(url=settings.qdrant_url, api_key=settings.qdrant_api_key)
+    try:
+        with session_scope() as session:
+            run = DedupRun(
+                package=package, scope=effective_scope, source=scope_source,
+                status="running", stage="scan",
+            )
+            session.add(run)
+            session.flush()
+            run_id = run.id
+
+        candidates, bug_by_id = _run_candidate_gen(
+            settings, store, package, top_k, knn_min_score,
+            effective_scope, scope_source, min_title_similarity, qdrant_workers,
+        )
+
+        if not candidates:
+            console.print("[yellow]No candidate pairs found.[/yellow]")
+            with session_scope() as session:
+                db_run = session.get(DedupRun, run_id)
+                if db_run:
+                    db_run.status = "completed"
+                    db_run.finished_at = datetime.now(timezone.utc)
+            return
+
+        _print_candidate_table(candidates, bug_by_id)
+
+        prefilter_result = _run_prefilter(
+            candidates, bug_by_id, settings, package,
+            use_classifier=not no_classifier, no_prefilter=no_prefilter,
+        )
+
+        if prefilter_result is not None:
+            console.print(
+                f"\n[bold]Scan complete:[/bold] "
+                f"{len(prefilter_result.candidates)} pairs would go to LLM, "
+                f"{len(prefilter_result.auto_accepted)} auto-accepted by classifier, "
+                f"{prefilter_result.auto_rejected} auto-rejected by classifier."
+            )
+        else:
+            console.print(f"\n[bold]Scan complete:[/bold] {len(candidates)} candidate pairs.")
+
+        with session_scope() as session:
+            db_run = session.get(DedupRun, run_id)
+            if db_run:
+                db_run.status = "completed"
+                db_run.finished_at = datetime.now(timezone.utc)
+                db_run.candidates_total = len(candidates)
+    finally:
+        store.close()
+
+
+@dedup_app.command(name="verify")
+def dedup_verify(
+    package: Annotated[str | None, typer.Option("--package", "-p")] = None,
+    top_k: Annotated[int | None, typer.Option("--top-k")] = None,
+    knn_min_score: Annotated[
+        float,
+        typer.Option("--min-score", help="Min score to keep a candidate (universal floor)"),
+    ] = 0.65,
+    scope: Annotated[
+        str,
+        typer.Option("--scope", help="all/cross/within"),
+    ] = "all",
+    source: Annotated[str | None, typer.Option("--source")] = None,
+    min_title_similarity: Annotated[
+        float, typer.Option("--min-title-similarity")
+    ] = 0.30,
+    batch_size: Annotated[
+        int, typer.Option("--batch-size", help="Number of pairs per LLM call")
+    ] = 10,
+    force: Annotated[
+        bool, typer.Option("--force", help="Ignore cached verdicts")
+    ] = False,
+    llm_workers: Annotated[
+        int, typer.Option("--llm-workers")
+    ] = 2,
+    qdrant_workers: Annotated[
+        int, typer.Option("--qdrant-workers")
+    ] = 4,
+    no_prefilter: Annotated[
+        bool, typer.Option("--no-prefilter", help="Disable TF-IDF gate + classifier")
+    ] = False,
+    no_classifier: Annotated[
+        bool, typer.Option("--no-classifier", help="TF-IDF gate only, skip classifier")
+    ] = False,
+) -> None:
+    """Re-run candidate generation + pre-filter, then LLM verification + clustering.
+
+    Requires OPENROUTER_API_KEY. Re-runs the CPU-only candidate generation and
+    pre-filter (fast), then verifies surviving pairs via the LLM and clusters
+    verified duplicates.
+    """
+    from blinker.db import init_db, session_scope
+    from blinker.embed.qdrant_client import QdrantStore
+    from blinker.models.dedup_run import DedupRun
+
+    init_db()
+    settings = get_settings()
+    effective_scope, scope_source = _validate_scope_source(scope, source)
+
+    if not settings.openrouter_api_key:
+        console.print(
+            "[red]OPENROUTER_API_KEY is required for dedup verify.[/red]"
+        )
+        raise typer.Exit(code=2)
+
+    store = QdrantStore(url=settings.qdrant_url, api_key=settings.qdrant_api_key)
+    run_id: int | None = None
+
+    def _complete_run(status: str, error: str | None = None) -> None:
+        if run_id is None:
+            return
+        with session_scope() as session:
+            db_run = session.get(DedupRun, run_id)
+            if db_run is not None:
+                db_run.status = status
+                db_run.finished_at = datetime.now(timezone.utc)
+                db_run.error = error
+                session.add(db_run)
+
+    try:
+        with session_scope() as session:
+            run = DedupRun(
+                package=package, scope=effective_scope, source=scope_source,
+                status="running", stage="verify",
+            )
+            session.add(run)
+            session.flush()
+            run_id = run.id
+
+        candidates, bug_by_id = _run_candidate_gen(
+            settings, store, package, top_k, knn_min_score,
+            effective_scope, scope_source, min_title_similarity, qdrant_workers,
+        )
+
+        if not candidates:
+            console.print("[yellow]No candidate pairs found.[/yellow]")
+            _complete_run("completed")
+            return
+
+        _print_candidate_table(candidates, bug_by_id)
+
+        prefilter_result = _run_prefilter(
+            candidates, bug_by_id, settings, package,
+            use_classifier=not no_classifier, no_prefilter=no_prefilter,
+        )
+        verified, interrupted = _run_llm_verify(
+            prefilter_result, candidates, bug_by_id, settings,
+            batch_size, llm_workers, force, run_id,
+        )
+
+        if interrupted:
+            _complete_run("interrupted")
+        else:
+            _complete_run("completed")
+
+        _run_clustering(verified, effective_scope)
+    except KeyboardInterrupt:
+        if run_id is not None:
+            _complete_run("interrupted")
+        console.print("[yellow]Interrupted.[/yellow]")
+        raise typer.Exit(code=0)
+    finally:
+        store.close()
+
+
+@dedup_app.command(name="audit")
+def dedup_audit(
+    package: Annotated[str | None, typer.Option("--package", "-p")] = None,
+    sample_clusters: Annotated[
+        int, typer.Option("--sample-clusters", help="Max clusters to audit")
+    ] = 50,
+    sample_rejections: Annotated[
+        int, typer.Option("--sample-rejections", help="Max rejected pairs to audit")
+    ] = 100,
+    batch_size: Annotated[
+        int, typer.Option("--batch-size")
+    ] = 10,
+    llm_workers: Annotated[
+        int, typer.Option("--llm-workers")
+    ] = 2,
+    fix: Annotated[
+        bool, typer.Option("--fix", help="Remove false positives from clusters")
+    ] = False,
+) -> None:
+    """Adversarial evaluation of clusters + rejected pairs.
+
+    Samples existing clusters (finds false positives — bugs wrongly clustered)
+    and rejected pairs (finds false negatives — missed duplicates). Writes
+    corrected labels to pair_verdicts and adjusts per-package thresholds.
+
+    Use ``--fix`` to automatically remove false-positive cluster members.
+    """
+    from blinker.db import init_db, session_scope
+    from blinker.dedup.audit_agent import AuditVerdict, audit_batch, build_audit_agent
+    from blinker.dedup.pair_verdicts import save_verdicts
+    from blinker.dedup.verify_agent import Verdict
+    from blinker.models.bug import Bug
+    from blinker.models.cluster import Cluster, ClusterMembership
+    from blinker.models.dedup_run import DedupRun
+    from blinker.models.pair_verdict import PairVerdict
+    from blinker.models.package_thresholds import PackageThresholds
+    from blinker.ui import make_progress
+    from concurrent.futures import ThreadPoolExecutor, wait as futures_wait
+    from rich.progress import BarColumn, SpinnerColumn, TaskProgressColumn, TextColumn
+    from sqlmodel import select
+    import random
+
+    init_db()
+    settings = get_settings()
+
+    if not settings.openrouter_api_key:
+        console.print("[red]OPENROUTER_API_KEY is required for dedup audit.[/red]")
+        raise typer.Exit(code=2)
+
+    if not package:
+        console.print("[red]--package is required for dedup audit.[/red]")
+        raise typer.Exit(code=2)
+
+    run_id: int | None = None
+
+    def _complete_run(status: str, error: str | None = None) -> None:
+        if run_id is None:
+            return
+        with session_scope() as session:
+            db_run = session.get(DedupRun, run_id)
+            if db_run is not None:
+                db_run.status = status
+                db_run.finished_at = datetime.now(timezone.utc)
+                db_run.error = error
+                session.add(db_run)
+
+    try:
+        with session_scope() as session:
+            run = DedupRun(
+                package=package, status="running", stage="audit",
+            )
+            session.add(run)
+            session.flush()
+            run_id = run.id
+
+        agent = build_audit_agent(settings)
+
+        # --- 1. Audit clusters (find false positives) ---
+        with session_scope() as session:
+            clusters = list(session.exec(
+                select(Cluster).where(Cluster.package == package)
+            ))
+            # Filter to clusters with >=2 members
+            cluster_ids = [c.id for c in clusters if c.member_count >= 2]
+
+        random.shuffle(cluster_ids)
+        cluster_ids = cluster_ids[:sample_clusters]
+
+        fp_pairs: list[tuple[int, int]] = []  # (canonical_id, member_id) false positives
+        tp_count = 0
+        total_cluster_pairs_audited = 0
+
+        if cluster_ids:
+            console.print(f"[bold]Auditing {len(cluster_ids)} clusters...[/bold]")
+
+            audit_batches: list[tuple[Bug, Bug]] = []
+            audit_pair_ids: list[tuple[int, int]] = []
+
+            # First pass: collect all (canonical_id, member_id) pairs as plain ints
+            raw_pairs: list[tuple[int, int]] = []
+            with session_scope() as session:
+                for cid in cluster_ids:
+                    members = list(session.exec(
+                        select(ClusterMembership).where(ClusterMembership.cluster_id == cid)
+                    ))
+                    cluster_obj = session.get(Cluster, cid)
+                    if not cluster_obj or not members:
+                        continue
+                    canonical_id = cluster_obj.canonical_bug_id
+                    if not canonical_id:
+                        continue
+                    for m in members:
+                        if m.bug_id != canonical_id:
+                            raw_pairs.append((canonical_id, m.bug_id))
+
+            # Second pass: load all needed bugs, refresh+expunge once
+            needed_ids = {a for a, _ in raw_pairs} | {b for _, b in raw_pairs}
+            with session_scope() as session:
+                bugs = list(session.exec(select(Bug).where(Bug.id.in_(needed_ids))))  # type: ignore[attr-defined]
+                for b in bugs:
+                    session.refresh(b)
+                    session.expunge(b)
+                bug_lookup = {b.id: b for b in bugs}
+
+            for canonical_id, member_id in raw_pairs:
+                canonical = bug_lookup.get(canonical_id)
+                member_bug = bug_lookup.get(member_id)
+                if canonical and member_bug:
+                    audit_batches.append((canonical, member_bug))
+                    audit_pair_ids.append((canonical_id, member_id))
+
+            # Batch and run
+            batches = [
+                (audit_batches[i:i+batch_size], audit_pair_ids[i:i+batch_size])
+                for i in range(0, len(audit_batches), batch_size)
+            ]
+
+            with make_progress(
+                TextColumn("[progress.description]{task.description}"),
+                BarColumn(),
+                TaskProgressColumn(),
+                TextColumn("({task.completed}/{task.total})"),
+                transient=True,
+            ) as progress:
+                task = progress.add_task("Auditing clusters", total=len(audit_batches))
+
+                def _audit_cluster_batch(batch_data):
+                    bug_pairs, _ = batch_data
+                    return audit_batch(agent, bug_pairs, "cluster members that were grouped as duplicates")
+
+                with ThreadPoolExecutor(max_workers=llm_workers) as executor:
+                    futures = {executor.submit(_audit_cluster_batch, b): b for b in batches}
+                    pending = set(futures.keys())
+                    while pending:
+                        done, pending = futures_wait(pending, return_when="FIRST_COMPLETED")
+                        for future in done:
+                            batch_data = futures[future]
+                            bug_batch, id_batch = batch_data
+                            try:
+                                verdicts = future.result()
+                            except Exception as exc:
+                                log.warning("audit_batch failed: %s", exc)
+                                progress.update(task, advance=len(bug_batch))
+                                continue
+
+                            for (a_id, b_id), verdict in zip(id_batch, verdicts):
+                                total_cluster_pairs_audited += 1
+                                if verdict.duplicate:
+                                    tp_count += 1
+                                else:
+                                    fp_pairs.append((a_id, b_id))
+
+                            # Write corrected verdicts
+                            with session_scope() as session:
+                                v_list = [
+                                    Verdict(
+                                        duplicate=v.duplicate,
+                                        confidence=v.confidence,
+                                        reason=f"adversarial audit: {v.reason}",
+                                    )
+                                    for v in verdicts
+                                ]
+                                save_verdicts(
+                                    session,
+                                    id_batch,
+                                    v_list,
+                                    {b.id: b for pair in bug_batch for b in pair},
+                                )
+
+                            progress.update(task, advance=len(bug_batch))
+
+        # --- 2. Audit rejected pairs (find false negatives) ---
+        with session_scope() as session:
+            rejected_verdicts = session.exec(
+                select(PairVerdict).where(PairVerdict.duplicate == False)  # noqa: E712
+            ).all()
+            # Extract IDs while still in session to avoid DetachedInstanceError
+            rejected_pair_ids = [(v.bug_a_id, v.bug_b_id) for v in rejected_verdicts]
+
+        random.shuffle(rejected_pair_ids)
+        rejected_pair_ids = rejected_pair_ids[:sample_rejections]
+
+        fn_pairs: list[tuple[int, int]] = []
+        tn_count = 0
+        total_rejection_pairs_audited = 0
+
+        if rejected_pair_ids:
+            console.print(f"[bold]Auditing {len(rejected_pair_ids)} rejected pairs...[/bold]")
+
+            rej_batches: list[tuple[Bug, Bug]] = []
+            rej_ids: list[tuple[int, int]] = []
+
+            with session_scope() as session:
+                for a_id, b_id in rejected_pair_ids:
+                    ba = session.get(Bug, a_id)
+                    bb = session.get(Bug, b_id)
+                    if ba and bb:
+                        session.refresh(ba)
+                        session.refresh(bb)
+                        session.expunge(ba)
+                        session.expunge(bb)
+                        rej_batches.append((ba, bb))
+                        rej_ids.append((a_id, b_id))
+
+            batches_rej = [
+                (rej_batches[i:i+batch_size], rej_ids[i:i+batch_size])
+                for i in range(0, len(rej_batches), batch_size)
+            ]
+
+            with make_progress(
+                TextColumn("[progress.description]{task.description}"),
+                BarColumn(),
+                TaskProgressColumn(),
+                transient=True,
+            ) as progress:
+                task = progress.add_task("Auditing rejections", total=len(rej_batches))
+
+                def _audit_rej_batch(batch_data):
+                    bug_pairs, _ = batch_data
+                    return audit_batch(agent, bug_pairs, "pairs that were previously rejected as non-duplicates")
+
+                with ThreadPoolExecutor(max_workers=llm_workers) as executor:
+                    futures = {executor.submit(_audit_rej_batch, b): b for b in batches_rej}
+                    pending = set(futures.keys())
+                    while pending:
+                        done, pending = futures_wait(pending, return_when="FIRST_COMPLETED")
+                        for future in done:
+                            batch_data = futures[future]
+                            bug_batch, id_batch = batch_data
+                            try:
+                                verdicts = future.result()
+                            except Exception as exc:
+                                log.warning("audit_rej failed: %s", exc)
+                                progress.update(task, advance=len(bug_batch))
+                                continue
+
+                            for (a_id, b_id), verdict in zip(id_batch, verdicts):
+                                total_rejection_pairs_audited += 1
+                                if verdict.duplicate:
+                                    fn_pairs.append((a_id, b_id))
+                                else:
+                                    tn_count += 1
+
+                            with session_scope() as session:
+                                v_list = [
+                                    Verdict(
+                                        duplicate=v.duplicate,
+                                        confidence=v.confidence,
+                                        reason=f"adversarial audit: {v.reason}",
+                                    )
+                                    for v in verdicts
+                                ]
+                                save_verdicts(
+                                    session,
+                                    id_batch,
+                                    v_list,
+                                    {b.id: b for pair in bug_batch for b in pair},
+                                )
+
+                            progress.update(task, advance=len(bug_batch))
+
+        # --- 3. Remove false positives from clusters (if --fix) ---
+        if fix and fp_pairs:
+            console.print(f"[yellow]Removing {len(fp_pairs)} false positives from clusters...[/yellow]")
+            with session_scope() as session:
+                for canonical_id, member_id in fp_pairs:
+                    session.exec(
+                        select(ClusterMembership).where(
+                            ClusterMembership.bug_id == member_id
+                        )
+                    )
+                    memberships = session.exec(
+                        select(ClusterMembership).where(ClusterMembership.bug_id == member_id)
+                    ).all()
+                    for m in memberships:
+                        session.delete(m)
+                    bug = session.get(Bug, member_id)
+                    if bug:
+                        bug.cluster_id = None
+                        session.add(bug)
+
+        # --- 4. Compute metrics + adjust thresholds ---
+        fp_count = len(fp_pairs)
+        fn_count = len(fn_pairs)
+        total_audited = total_cluster_pairs_audited + total_rejection_pairs_audited
+
+        precision = tp_count / (tp_count + fp_count) if (tp_count + fp_count) > 0 else 1.0
+        recall = tp_count / (tp_count + fn_count) if (tp_count + fn_count) > 0 else 1.0
+        f1 = (
+            2 * precision * recall / (precision + recall)
+            if (precision + recall) > 0 else 0.0
+        )
+
+        console.print(
+            f"\n[bold]Audit results:[/bold]\n"
+            f"  Cluster pairs audited: {total_cluster_pairs_audited} "
+            f"(TP={tp_count}, FP={fp_count})\n"
+            f"  Rejection pairs audited: {total_rejection_pairs_audited} "
+            f"(TN={tn_count}, FN={fn_count})\n"
+            f"  Precision: {precision:.2%}, Recall: {recall:.2%}, F1: {f1:.2%}"
+        )
+
+        # --- 5. Adjust per-package thresholds ---
+        with session_scope() as session:
+            pt = session.exec(
+                select(PackageThresholds).where(PackageThresholds.package == package)
+            ).first()
+
+            if pt is None:
+                pt = PackageThresholds(package=package)
+
+            pt.last_audit_at = datetime.now(timezone.utc)
+            pt.last_audit_precision = precision
+            pt.last_audit_recall = recall
+            pt.last_audit_f1 = f1
+            pt.total_audited = total_audited
+            pt.false_positives_found = fp_count
+            pt.false_negatives_found = fn_count
+
+            # Threshold adjustment: if precision is low, raise accept_threshold
+            # (be more conservative about auto-accepting). If recall is low,
+            # lower reject_threshold (be less aggressive about auto-rejecting).
+            old_accept = pt.accept_threshold
+            old_reject = pt.reject_threshold
+
+            if precision < 0.80:
+                pt.accept_threshold = min(0.95, pt.accept_threshold + 0.05)
+            if recall < 0.80:
+                pt.reject_threshold = max(0.05, pt.reject_threshold - 0.05)
+
+            if pt.accept_threshold != old_accept or pt.reject_threshold != old_reject:
+                console.print(
+                    f"[yellow]Threshold adjustments:[/yellow]\n"
+                    f"  accept: {old_accept:.2f} → {pt.accept_threshold:.2f}\n"
+                    f"  reject: {old_reject:.2f} → {pt.reject_threshold:.2f}"
+                )
+            else:
+                console.print("[green]Thresholds unchanged (metrics within target).[/green]")
+
+            session.add(pt)
+
+        _complete_run("completed")
+    except KeyboardInterrupt:
+        _complete_run("interrupted")
+        console.print("[yellow]Interrupted.[/yellow]")
+        raise typer.Exit(code=0)
 
 
 @app.command(rich_help_panel="Inspect")

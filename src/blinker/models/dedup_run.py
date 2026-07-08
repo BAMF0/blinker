@@ -19,6 +19,8 @@ class DedupRun(SQLModel, table=True):
 
     id: Optional[int] = Field(default=None, primary_key=True)
     package: str | None = Field(default=None, index=True)
+    scope: str | None = Field(default=None, index=True)  # all|cross|within
+    source: str | None = Field(default=None, index=True)  # launchpad|github
     started_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     finished_at: datetime | None = None
     candidates_total: int = Field(default=0)
@@ -26,3 +28,5 @@ class DedupRun(SQLModel, table=True):
     reused_count: int = Field(default=0)
     status: str = Field(default="running")  # running|completed|interrupted|failed
     error: str | None = None
+    # Tracks which stage of the dedup pipeline this run represents.
+    stage: str = Field(default="full")  # scan|verify|full|audit

@@ -21,6 +21,7 @@ from sqlmodel import Session, select
 from blinker.db import session_scope
 from blinker.dedup.union_find import UnionFind
 from blinker.models.bug import Bug
+from blinker.models.categorization import Categorization
 from blinker.models.cluster import Cluster, ClusterMembership
 
 log = logging.getLogger(__name__)
@@ -44,6 +45,88 @@ class ClusterResult:
     clusters_updated: int = 0
     bugs_assigned: int = 0
     total_clusters: int = 0
+
+
+def _load_source_specific_clusters(
+    session: Session,
+) -> tuple[dict[int, set[int]], dict[int, int]]:
+    """Return (members_by_cluster, canonical_by_cluster) for single-source clusters."""
+    rows = list(
+        session.exec(
+            select(ClusterMembership, Bug).where(ClusterMembership.bug_id == Bug.id)  # type: ignore[arg-type]
+        )
+    )
+    grouped: dict[int, list[Bug]] = {}
+    for membership, bug in rows:
+        grouped.setdefault(membership.cluster_id, []).append(bug)
+
+    members: dict[int, set[int]] = {}
+    canonical: dict[int, int] = {}
+    for cluster_id, bugs in grouped.items():
+        sources = {b.source.value for b in bugs}
+        if len(sources) != 1:
+            continue
+        members[cluster_id] = {b.id for b in bugs if b.id is not None}  # type: ignore[misc]
+        canonical_bug = max(
+            bugs,
+            key=lambda b: (b.updated_at or datetime.min, b.id or 0),
+        )
+        canonical[cluster_id] = canonical_bug.id  # type: ignore[assignment]
+    return members, canonical
+
+
+def expand_verified_pairs_for_source_clusters(
+    pairs: list[VerifiedPair],
+    session: Session | None = None,
+) -> list[VerifiedPair]:
+    """Expand verified pairs that touch source-specific cluster canonicals.
+
+    When a verified pair connects the canonical bug of a source-specific
+    cluster to another bug/cluster, we expand it into pairs that connect every
+    member of that source-specific cluster to the other side. This makes the
+    resulting cluster contain the full source-specific cluster rather than only
+    its representative.
+    """
+    if not pairs:
+        return []
+    if session is None:
+        with session_scope() as s:
+            return expand_verified_pairs_for_source_clusters(pairs, s)
+
+    members, canonical = _load_source_specific_clusters(session)
+    if not canonical:
+        return pairs
+
+    canonical_to_cluster = {bug_id: cid for cid, bug_id in canonical.items()}
+
+    expanded: list[VerifiedPair] = []
+    seen: set[tuple[int, int]] = set()
+    for pair in pairs:
+        endpoints = (pair.a, pair.b)
+        work: list[tuple[int, int]] = [(pair.a, pair.b)]
+        for idx, bug_id in enumerate(endpoints):
+            cluster_id = canonical_to_cluster.get(bug_id)
+            if cluster_id is None:
+                continue
+            other = endpoints[1 - idx]
+            for member_id in members[cluster_id]:
+                if member_id != bug_id and member_id != other:
+                    work.append((member_id, other))
+
+        for a, b in work:
+            key = tuple(sorted((a, b)))
+            if key in seen:
+                continue
+            seen.add(key)
+            expanded.append(
+                VerifiedPair(
+                    a=key[0],
+                    b=key[1],
+                    confidence=pair.confidence,
+                    reason=pair.reason,
+                )
+            )
+    return expanded
 
 
 def _pick_canonical(bugs: list[Bug]) -> Bug:
@@ -138,6 +221,21 @@ def cluster_pairs(pairs: list[VerifiedPair]) -> ClusterResult:
                 session.flush()
                 result.clusters_updated += 1
 
+            # Clear ALL existing memberships for this cluster so stale members
+            # (bugs no longer in this cluster after re-clustering, e.g. a
+            # pair that was dropped) are removed. ``_clear_old_membership``
+            # only covers bugs in the current run's pairs, so without this
+            # a bug that left the cluster between runs would keep a stale
+            # membership row and never be detected as an orphan.
+            stale_memberships = session.exec(
+                select(ClusterMembership).where(
+                    ClusterMembership.cluster_id == cluster.id  # type: ignore[attr-defined]
+                )
+            ).all()
+            for m in stale_memberships:
+                session.delete(m)
+            session.flush()
+
             # Persist memberships.
             for bug in bugs:
                 bug.cluster_id = cluster.id
@@ -164,16 +262,50 @@ def cluster_pairs(pairs: list[VerifiedPair]) -> ClusterResult:
 
             result.total_clusters += 1
 
-        # Clear cluster_id for bugs that are no longer in any cluster.
+        # Clear cluster_id for bugs that are no longer a member of any
+        # cluster. A bug is genuinely orphaned only when it has no
+        # ClusterMembership row left — ``_clear_old_membership`` already
+        # removed stale rows for bugs in this run, so this catches bugs
+        # whose membership was removed previously. Scoping by actual
+        # membership absence (rather than ``all_member_ids``) keeps
+        # cross-scope / cross-package clusters intact when dedup is run
+        # with a limited scope.
         orphaned = session.exec(
             select(Bug).where(
-                Bug.cluster_id.is_not(None),  # type: ignore[attr-type]
-                ~Bug.id.in_(all_member_ids) if all_member_ids else False,  # type: ignore[attr-defined]
+                Bug.cluster_id.is_not(None),  # type: ignore[attr-defined]
+                ~Bug.id.in_(select(ClusterMembership.bug_id)),  # type: ignore[attr-defined]
             )
         ).all()
         for bug in orphaned:
             bug.cluster_id = None
             session.add(bug)
+
+        # Clean up cluster rows that no longer have any memberships. This can
+        # happen when source-specific clusters are merged into a cross-source
+        # cluster and their old row is left empty. Also delete their
+        # Categorization audit rows so a later cluster reusing this id (SQLite
+        # may recycle non-AUTOINCREMENT primary keys) does not inherit a
+        # stale categorization.
+        for cluster in session.exec(select(Cluster)).all():
+            membership_count = len(
+                list(
+                    session.exec(
+                        select(ClusterMembership).where(
+                            ClusterMembership.cluster_id == cluster.id  # type: ignore[arg-type]
+                        )
+                    )
+                )
+            )
+            if membership_count == 0:
+                stale_cats = session.exec(
+                    select(Categorization).where(
+                        Categorization.target_type == "cluster",
+                        Categorization.target_id == cluster.id,
+                    )
+                ).all()
+                for cat in stale_cats:
+                    session.delete(cat)
+                session.delete(cluster)
 
     log.info(
         "clustering done: %d created, %d updated, %d bugs assigned, %d total clusters",

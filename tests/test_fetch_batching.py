@@ -7,7 +7,7 @@ skipping work end-to-end.
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 from contextlib import contextmanager
 
 from sqlmodel import Session, SQLModel, create_engine, select

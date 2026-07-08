@@ -120,6 +120,8 @@ class LaunchpadSource:
         for task in bugs:
             count += 1
             bug = task.bug
+            dup_of = bug.duplicate_of
+            duplicate_of_source_id = str(dup_of.id) if dup_of is not None else None
             yield RawBug(
                 source=self.source,
                 source_id=str(bug.id),
@@ -133,6 +135,7 @@ class LaunchpadSource:
                 labels=list(bug.tags) if bug.tags else [],
                 created_at=_lp_dt(bug.date_created),
                 updated_at=_lp_dt(bug.date_last_updated),
+                duplicate_of_source_id=duplicate_of_source_id,
             )
         if count == 0:
             log.info("Launchpad returned no bugs for package %r", package)

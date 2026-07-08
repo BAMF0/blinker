@@ -94,7 +94,7 @@ def _persist(session: Session, bug: Bug) -> Bug:
     return bug
 
 
-def _make_bug(bid: int, title: str, package: str = "foo", eid: str | None = "e1", source: BugSource = BugSource.LAUNCHPAD) -> Bug:
+def _make_bug(bid: int, title: str, package: str = "foo", eid: str | None = "e1", source: BugSource = BugSource.LAUNCHPAD, cluster_id: int | None = None) -> Bug:
     return Bug(
         id=bid,
         source=source,
@@ -104,6 +104,7 @@ def _make_bug(bid: int, title: str, package: str = "foo", eid: str | None = "e1"
         package=package,
         status=BugStatus.OPEN,
         embedding_id=eid,
+        cluster_id=cluster_id,
     )
 
 
@@ -199,6 +200,71 @@ def test_pair_dedup_uses_higher_score(settings, session, monkeypatch):
     assert pair.source == "knn"
 
 
+def test_blocking_pair_below_knn_min_score_filtered(settings, session, monkeypatch):
+    """A blocking pair with lexical score above --min-title-similarity but
+    below --min-score must be dropped by the universal floor (reproduces
+    the user's 0.413 scenario)."""
+    from blinker.dedup import candidates as cand_mod
+
+    monkeypatch.setattr(cand_mod, "session_scope", lambda: _ctx(session))
+    # Same first two tokens → prefix blocking key collision, but different
+    # content → lexical Jaccard lands between 0.10 and 0.65.
+    _persist(session, _make_bug(1, "Crash report alpha beta gamma delta"))
+    _persist(session, _make_bug(2, "Crash report zeta eta theta iota"))
+
+    store = FakeQdrantStore(fake_vectors={}, fake_hits={})
+    pairs = generate_candidates(
+        FakeEmbedder(), store, settings,
+        knn_min_score=0.65,
+        min_title_similarity=0.10,
+    )
+    assert not any({p.a, p.b} == {1, 2} for p in pairs)
+
+
+def test_version_mismatch_pair_filtered_end_to_end(settings, session, monkeypatch):
+    """The exact user scenario: two upgrade-fails reports for different
+    Ubuntu versions. Version preservation lowers the lexical score and the
+    universal floor drops the pair before LLM verification."""
+    from blinker.dedup import candidates as cand_mod
+
+    monkeypatch.setattr(cand_mod, "session_scope", lambda: _ctx(session))
+    _persist(session, _make_bug(1, "18.04 -20.04 upgrade fails repeatedly.  ppa -purge didn't cure it"))
+    _persist(session, _make_bug(2, "upgrade from 14.04 to 16.04 fails"))
+
+    store = FakeQdrantStore(fake_vectors={}, fake_hits={})
+    pairs = generate_candidates(
+        FakeEmbedder(), store, settings,
+        knn_min_score=0.65,
+        min_title_similarity=0.10,
+    )
+    assert not any({p.a, p.b} == {1, 2} for p in pairs)
+
+
+def test_knn_entry_not_replaced_by_higher_blocking_score(settings, session, monkeypatch):
+    """A blocking hit must never overwrite an existing k-NN entry, even if
+    the lexical score is higher. Otherwise the cosine-tuned auto-accept/reject
+    gates in the CLI would be bypassed."""
+    from blinker.dedup import candidates as cand_mod
+
+    monkeypatch.setattr(cand_mod, "session_scope", lambda: _ctx(session))
+    # Identical titles → lexical similarity 1.0 from blocking.
+    # k-NN reports a lower cosine score.
+    _persist(session, _make_bug(1, "Crash on startup"))
+    _persist(session, _make_bug(2, "Crash on startup"))
+
+    hits = {
+        1: [Hit(1, 2, 0.70, "launchpad", "Crash on startup")],
+        2: [Hit(2, 1, 0.70, "launchpad", "Crash on startup")],
+    }
+    store = FakeQdrantStore(fake_vectors={1: [1, 0, 0, 0], 2: [1, 0, 0, 0]}, fake_hits=hits)
+
+    pairs = generate_candidates(FakeEmbedder(), store, settings, knn_min_score=0.5)
+    pair = next(p for p in pairs if {p.a, p.b} == {1, 2})
+    # k-NN entry preserved despite blocking having a higher (1.0) score.
+    assert pair.source == "knn"
+    assert pair.score == 0.70
+
+
 def test_self_pair_excluded(settings, session, monkeypatch):
     from blinker.dedup import candidates as cand_mod
 
@@ -231,16 +297,129 @@ def test_cross_source_only_filters_same_source(settings, session, monkeypatch):
     store = FakeQdrantStore(fake_vectors=vecs, fake_hits=hits)
 
     all_pairs = generate_candidates(
-        FakeEmbedder(), store, settings, knn_min_score=0.5, cross_source_only=False
+        FakeEmbedder(), store, settings, knn_min_score=0.5, scope="all"
     )
     assert any({p.a, p.b} == {1, 2} for p in all_pairs)
     assert any({p.a, p.b} == {1, 3} for p in all_pairs)
 
     cross_pairs = generate_candidates(
-        FakeEmbedder(), store, settings, knn_min_score=0.5, cross_source_only=True
+        FakeEmbedder(), store, settings, knn_min_score=0.5, scope="cross"
     )
     assert any({p.a, p.b} == {1, 2} for p in cross_pairs)
     assert not any({p.a, p.b} == {1, 3} for p in cross_pairs)
+
+
+def test_within_scope_filters_other_source(settings, session, monkeypatch):
+    from blinker.dedup import candidates as cand_mod
+
+    monkeypatch.setattr(cand_mod, "session_scope", lambda: _ctx(session))
+    lp1 = _persist(session, _make_bug(1, "Crash on startup", source=BugSource.LAUNCHPAD))
+    lp2 = _persist(session, _make_bug(2, "Crash on launch", source=BugSource.LAUNCHPAD))
+    gh = _persist(session, _make_bug(3, "Crash on startup", source=BugSource.GITHUB))
+
+    hits = {
+        1: [Hit(1, 2, 0.92, "launchpad", "Crash on launch")],
+        2: [Hit(2, 1, 0.92, "launchpad", "Crash on startup")],
+        3: [Hit(3, 1, 0.92, "github", "Crash on startup")],
+    }
+    vecs = {1: [1, 0, 0, 0], 2: [1, 0, 0, 0], 3: [1, 0, 0, 0]}
+    store = FakeQdrantStore(fake_vectors=vecs, fake_hits=hits)
+
+    lp_pairs = generate_candidates(
+        FakeEmbedder(), store, settings, knn_min_score=0.5, scope="within", source="launchpad"
+    )
+    assert any({p.a, p.b} == {1, 2} for p in lp_pairs)
+    assert not any(p.a == 3 or p.b == 3 for p in lp_pairs)
+
+    gh_pairs = generate_candidates(
+        FakeEmbedder(), store, settings, knn_min_score=0.5, scope="within", source="github"
+    )
+    # Only one github bug → no intra-github pairs.
+    assert gh_pairs == []
+
+
+def test_cluster_aware_skip(settings, session, monkeypatch):
+    """Pairs where both bugs are already in the same cluster should be
+    skipped — they were verified as duplicates in a prior run."""
+    from blinker.dedup import candidates as cand_mod
+
+    monkeypatch.setattr(cand_mod, "session_scope", lambda: _ctx(session))
+    # Both bugs in cluster 5 — a prior run already merged them.
+    _persist(session, _make_bug(1, "Crash on startup", cluster_id=5))
+    _persist(session, _make_bug(2, "Crash on launch", cluster_id=5))
+
+    hits = {
+        1: [Hit(1, 2, 0.92, "launchpad", "Crash on launch")],
+        2: [Hit(2, 1, 0.92, "launchpad", "Crash on startup")],
+    }
+    store = FakeQdrantStore(fake_vectors={1: [1, 0, 0, 0], 2: [1, 0, 0, 0]}, fake_hits=hits)
+
+    pairs = generate_candidates(FakeEmbedder(), store, settings, knn_min_score=0.5)
+    assert not any({p.a, p.b} == {1, 2} for p in pairs)
+
+
+def test_different_clusters_still_compared(settings, session, monkeypatch):
+    """Bugs in different clusters should still be compared — they may need
+    to be merged into a single cluster."""
+    from blinker.dedup import candidates as cand_mod
+
+    monkeypatch.setattr(cand_mod, "session_scope", lambda: _ctx(session))
+    _persist(session, _make_bug(1, "Crash on startup", cluster_id=5))
+    _persist(session, _make_bug(2, "Crash on launch", cluster_id=7))
+
+    hits = {
+        1: [Hit(1, 2, 0.92, "launchpad", "Crash on launch")],
+        2: [Hit(2, 1, 0.92, "launchpad", "Crash on startup")],
+    }
+    store = FakeQdrantStore(fake_vectors={1: [1, 0, 0, 0], 2: [1, 0, 0, 0]}, fake_hits=hits)
+
+    pairs = generate_candidates(FakeEmbedder(), store, settings, knn_min_score=0.5)
+    assert any({p.a, p.b} == {1, 2} for p in pairs)
+
+
+def test_blocking_bucket_size_cap(settings, session, monkeypatch):
+    """Blocking buckets larger than MAX_BUCKET_SIZE should be skipped
+    entirely to avoid O(n²) pair enumeration on huge buckets."""
+    from blinker.dedup import candidates as cand_mod
+
+    monkeypatch.setattr(cand_mod, "session_scope", lambda: _ctx(session))
+    # Create MAX_BUCKET_SIZE + 1 bugs with identical titles so they all
+    # share the same signature blocking key → one oversized bucket.
+    from blinker.dedup.candidates import MAX_BUCKET_SIZE
+
+    n = MAX_BUCKET_SIZE + 1
+    for i in range(1, n + 1):
+        _persist(session, _make_bug(i, "Crash on startup"))
+
+    store = FakeQdrantStore(fake_vectors={}, fake_hits={})
+    pairs = generate_candidates(
+        FakeEmbedder(), store, settings,
+        knn_min_score=0.5,
+        min_title_similarity=0.10,
+    )
+    # No pairs should be generated — the only blocking bucket is oversized.
+    assert pairs == []
+
+
+def test_blocking_bucket_under_cap_still_works(settings, session, monkeypatch):
+    """Blocking buckets at or under MAX_BUCKET_SIZE should still generate pairs."""
+    from blinker.dedup import candidates as cand_mod
+
+    monkeypatch.setattr(cand_mod, "session_scope", lambda: _ctx(session))
+    from blinker.dedup.candidates import MAX_BUCKET_SIZE
+
+    n = MAX_BUCKET_SIZE  # exactly at the cap
+    for i in range(1, n + 1):
+        _persist(session, _make_bug(i, "Crash on startup"))
+
+    store = FakeQdrantStore(fake_vectors={}, fake_hits={})
+    pairs = generate_candidates(
+        FakeEmbedder(), store, settings,
+        knn_min_score=0.5,
+        min_title_similarity=0.10,
+    )
+    # Identical titles → lexical similarity 1.0 ≥ 0.5 floor.
+    assert len(pairs) > 0
 
 
 # ---- helper ------------------------------------------------------------------

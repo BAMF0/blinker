@@ -29,6 +29,8 @@ class RawBug(BaseModel):
     labels: list[str] = Field(default_factory=list)
     created_at: datetime | None = None
     updated_at: datetime | None = None
+    # Launchpad duplicate_of link (source_id of canonical bug, if applicable).
+    duplicate_of_source_id: str | None = None
 
     # Allow arbitrary extra keys so tests don't fail on unknown input metadata.
     model_config: dict[str, Any] = {"extra": "allow"}  # type: ignore[assignment]

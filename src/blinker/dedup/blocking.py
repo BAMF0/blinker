@@ -27,16 +27,35 @@ _STOP = frozenset(
     """.split()
 )
 
-_TOKEN_RE = re.compile(r"[A-Za-z0-9]+")
+# Matches version-like sequences (e.g. ``18.04``, ``2.7.18``) as a single
+# token so they are not split into bare integers by ``_TOKEN_RE``. Keeping
+# version tokens atomic is what lets blocking keys and lexical similarity
+# distinguish ``18.04 -> 20.04`` from ``14.04 -> 16.04`` upgrade reports.
+_VERSION_RE = re.compile(r"\d+(?:\.\d+)+")
+# Version sequences first (longest match), then alnum runs.
+_TOKEN_RE = re.compile(r"\d+(?:\.\d+)+|[A-Za-z0-9]+")
 _TRACES = re.compile(r"(Traceback|File \", line \d+| at 0x[0-9a-fA-F]+)")
 
 
-def _title_tokens(title: str) -> list[str]:
+def _tokenize_with_versions(text: str) -> list[str]:
+    """Tokenize ``text`` preserving version sequences (``18.04``) atomically.
+
+    Drops stopwords and one/two-character tokens. Version tokens are always
+    at least three characters (``X.Y``) so they survive the length filter
+    without special-casing. Shared between blocking and lexical similarity
+    so the two paths agree on what counts as a token.
+    """
+    if not text:
+        return []
     return [
-        t.casefold()
-        for t in _TOKEN_RE.findall(title)
-        if t.casefold() not in _STOP and len(t) > 2
+        tok
+        for tok in _TOKEN_RE.findall(str(text).casefold())
+        if len(tok) > 2 and tok not in _STOP
     ]
+
+
+def _title_tokens(title: str) -> list[str]:
+    return _tokenize_with_versions(title)
 
 
 def blocking_keys(bug: Bug) -> list[str]:
@@ -45,9 +64,11 @@ def blocking_keys(bug: Bug) -> list[str]:
     Strategy:
       - ``pkg:<package>:sig:<hash>`` — package + bag-of-tokens signature of the
         title (first 4 tokens, sorted) so rephrasings of the same symptom land
-        in the same bucket.
-      - ``prefix:<first-token>:<second-token>`` — coarse global bucket useful
-        when package is missing (e.g. GitHub issues with no package mapping).
+        in the same bucket. This is the primary key for packaged bugs.
+      - ``prefix:<first-token>:<second-token>`` — coarse fallback bucket emitted
+        **only** when the bug has no package (e.g. GitHub issues with no package
+        mapping). Emitting it for packaged bugs causes O(n²) bucket explosions
+        for packages where most titles share the same first two tokens.
       - ``trace:<has-trace>`` — only useful combined with others; emitted only
         when the body contains a traceback so trace-heavy bugs collide.
 
@@ -63,7 +84,7 @@ def blocking_keys(bug: Bug) -> list[str]:
         sig = ",".join(sorted(toks[:4]))
         keys.append(f"pkg:{pkg}:sig:{_short_hash(sig)}")
 
-    if len(toks) >= 2:
+    if not pkg and len(toks) >= 2:
         keys.append(f"prefix:{toks[0]}:{toks[1]}")
 
     if bug.body and _TRACES.search(bug.body):

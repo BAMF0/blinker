@@ -6,11 +6,8 @@ are auto-rejected before any LLM call.
 """
 from __future__ import annotations
 
-import re
+from blinker.dedup.blocking import _tokenize_with_versions
 
-from blinker.dedup.blocking import _STOP
-
-_TOKEN_RE = re.compile(r"[a-z0-9]+")
 _MIN_TITLE_TOKENS = 3
 
 
@@ -18,14 +15,12 @@ def _tokens(text: str | None) -> set[str]:
     """Return normalized content tokens from a string.
 
     Drops stopwords and one/two-character tokens to keep signal high.
+    Version sequences (``18.04``) are kept atomic via the shared tokenizer
+    so reports referencing different versions are not scored as near-duplicates.
     """
     if not text:
         return set()
-    return {
-        tok
-        for tok in _TOKEN_RE.findall(str(text).casefold())
-        if len(tok) > 2 and tok not in _STOP
-    }
+    return set(_tokenize_with_versions(text))
 
 
 def _jaccard(a: set[str], b: set[str]) -> float:

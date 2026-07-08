@@ -53,6 +53,10 @@ class Bug(SQLModel, table=True):
     embedding_id: str | None = None
     # Cluster membership (set by dedup pipeline).
     cluster_id: Optional[int] = Field(default=None, foreign_key="clusters.id", index=True)
+    # Launchpad duplicate_of link (source_id of the canonical bug, if this bug
+    # is marked as a duplicate on Launchpad). Used as free ground-truth labels
+    # for the classifier training.
+    duplicate_of_source_id: str | None = Field(default=None, index=True)
 
     def __hash__(self) -> int:
         return hash(self.id)

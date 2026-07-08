@@ -40,6 +40,17 @@ class Settings(BaseSettings):
     dedup_confidence_threshold: float = Field(0.7, ge=0.0, le=1.0)
     dedup_top_k: int = Field(15, ge=1, le=200)
 
+    # Pre-filter (CPU-based ML before LLM verification)
+    dedup_min_tfidf_similarity: float = Field(0.25, ge=0.0, le=1.0)
+    dedup_combined_score_floor: float = Field(0.20, ge=0.0, le=1.0)
+    dedup_classifier_accept_threshold: float = Field(0.85, ge=0.0, le=1.0)
+    dedup_classifier_reject_threshold: float = Field(0.15, ge=0.0, le=1.0)
+    dedup_classifier_min_samples: int = Field(50, ge=10)
+
+    # Adaptive top_k for large packages
+    dedup_adaptive_top_k_threshold: int = Field(5000, ge=100)
+    dedup_adaptive_top_k_value: int = Field(8, ge=1)
+
     @property
     def sqlite_url(self) -> str:
         return f"sqlite:///{self.sqlite_path.resolve()}"
