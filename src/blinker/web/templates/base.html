@@ -66,40 +66,44 @@
        x-data="{ activeTab: '{{ active_tab|default('overview') }}' }">
     <div class="flex gap-1 border-b border-edge-dark dark:border-edge-dark border-edge-light overflow-x-auto">
       <button @click="activeTab='overview'"
-              hx-get="/packages/{{ package }}/view/overview" hx-target="#view-content" hx-push-url="true"
+              hx-get="/packages/{{ package }}/view/overview" hx-target="#view-content"
               :class="activeTab==='overview' ? 'border-accent text-accent' : 'border-transparent text-gray-500 hover:text-gray-300'"
               class="flex items-center gap-1.5 py-2.5 px-3 text-xs font-medium border-b-2 transition-colors whitespace-nowrap">
         <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3.75 6A2.25 2.25 0 016 3.75h2.25A2.25 2.25 0 0110.5 6v2.25a2.25 2.25 0 01-2.25 2.25H6a2.25 2.25 0 01-2.25-2.25V6zM3.75 15.75A2.25 2.25 0 016 13.5h2.25a2.25 2.25 0 012.25 2.25V18a2.25 2.25 0 01-2.25 2.25H6A2.25 2.25 0 013.75 18v-2.25zM13.5 6a2.25 2.25 0 012.25-2.25H18A2.25 2.25 0 0120.25 6v2.25A2.25 2.25 0 0118 10.5h-2.25A2.25 2.25 0 0113.5 8.25V6zM13.5 15.75a2.25 2.25 0 012.25-2.25H18a2.25 2.25 0 012.25 2.25V18A2.25 2.25 0 0118 20.25h-2.25A2.25 2.25 0 0113.5 18v-2.25z"/></svg>
         Overview
       </button>
       <button @click="activeTab='bugs'"
-              hx-get="/packages/{{ package }}/view/bugs" hx-target="#view-content" hx-push-url="true"
+              hx-get="/packages/{{ package }}/view/bugs" hx-target="#view-content"
               :class="activeTab==='bugs' ? 'border-accent text-accent' : 'border-transparent text-gray-500 hover:text-gray-300'"
               class="flex items-center gap-1.5 py-2.5 px-3 text-xs font-medium border-b-2 transition-colors whitespace-nowrap">
         <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 12.75c1.148 0 2.078.082 3.073.491.363.149.746.334 1.027.611.272.268.46.617.595.993.142.393.21.822.21 1.294v.625a2.25 2.25 0 01-2.25 2.25H8.25a2.25 2.25 0 01-2.25-2.25v-.625c0-.472.068-.901.21-1.294.135-.376.323-.725.595-.993.281-.277.664-.462 1.027-.611.995-.409 1.925-.491 3.073-.491zM9 6.75a3 3 0 116 0 3 3 0 01-6 0zM3.75 12h.007v.007H3.75V12zm0 6h.007v.007H3.75V18z"/></svg>
         Bugs
       </button>
       <button @click="activeTab='clusters'"
-              hx-get="/packages/{{ package }}/view/clusters" hx-target="#view-content" hx-push-url="true"
+              hx-get="/packages/{{ package }}/view/clusters" hx-target="#view-content"
               :class="activeTab==='clusters' ? 'border-accent text-accent' : 'border-transparent text-gray-500 hover:text-gray-300'"
               class="flex items-center gap-1.5 py-2.5 px-3 text-xs font-medium border-b-2 transition-colors whitespace-nowrap">
         <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6.429 9.75L2.25 12l4.179 2.25m0-4.5l5.571 3 5.571-3m-11.142 0L2.25 7.5 12 2.25l9.75 5.25-4.179 2.25m0 0L21.75 12l-4.179 2.25m0 0l4.179 2.25L12 21.75 2.25 16.5l4.179-2.25m11.142 0l-5.571 3-5.571-3"/></svg>
         Clusters
       </button>
       <button @click="activeTab='actions'"
-              hx-get="/packages/{{ package }}/view/actions" hx-target="#view-content" hx-push-url="true"
+              hx-get="/packages/{{ package }}/view/actions" hx-target="#view-content"
               :class="activeTab==='actions' ? 'border-accent text-accent' : 'border-transparent text-gray-500 hover:text-gray-300'"
               class="flex items-center gap-1.5 py-2.5 px-3 text-xs font-medium border-b-2 transition-colors whitespace-nowrap">
         <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12h3.75M9 15h3.75M9 18h3.75m3 .021c.397.039.803.064 1.207.064 2.735 0 5.29-1.046 7.224-2.765a.75.75 0 00.238-.525c0-.197-.084-.386-.238-.525A10.39 10.39 0 00114.25 10.5c-.404 0-.803.025-1.207.064m0 0c-.065-.21-.108-.426-.126-.644A3.75 3.75 0 0015 6.347a3.75 3.75 0 00-4.473-3.685m0 0a3.75 3.75 0 00-4.473 3.685c.018.218.061.434.126.644M9 21V9.75M9 6.625c0-.24 0-.473.018-.698M9 6.625c0-.24 0-.473.018-.698M9 6.625V5.25M14.227 6.625V5.25M14.227 6.625c0-.24 0-.473-.018-.698m0 0A3.75 3.75 0 009 2.75c-.667 0-1.291.173-1.834.477m0 0a3.75 3.75 0 00-1.914 3.27c.018.218.061.434.126.644"/></svg>
         Actions
       </button>
       <a href="/packages/{{ package }}/runs"
-         class="flex items-center gap-1.5 py-2.5 px-3 text-xs font-medium border-b-2 border-transparent text-gray-500 hover:text-gray-300 transition-colors whitespace-nowrap {% block tab_runs %}{% endblock %}">
+         @click="activeTab='runs'"
+         :class="activeTab==='runs' ? 'border-accent text-accent' : 'border-transparent text-gray-500 hover:text-gray-300'"
+         class="flex items-center gap-1.5 py-2.5 px-3 text-xs font-medium border-b-2 transition-colors whitespace-nowrap">
         <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 6v6h4.5m4.5 0a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>
         Runs
       </a>
       <a href="/packages/{{ package }}/metrics"
-         class="flex items-center gap-1.5 py-2.5 px-3 text-xs font-medium border-b-2 border-transparent text-gray-500 hover:text-gray-300 transition-colors whitespace-nowrap {% block tab_metrics %}{% endblock %}">
+         @click="activeTab='metrics'"
+         :class="activeTab==='metrics' ? 'border-accent text-accent' : 'border-transparent text-gray-500 hover:text-gray-300'"
+         class="flex items-center gap-1.5 py-2.5 px-3 text-xs font-medium border-b-2 transition-colors whitespace-nowrap">
         <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 13.125C3 12.504 3.504 12 4.125 12h2.25c.621 0 1.125.504 1.125 1.125v6.75C7.5 20.496 6.996 21 6.375 21h-2.25A1.125 1.125 0 013 19.875v-6.75zM9.75 8.625c0-.621.504-1.125 1.125-1.125h2.25c.621 0 1.125.504 1.125 1.125v11.25c0 .621-.504 1.125-1.125 1.125h-2.25a1.125 1.125 0 01-1.125-1.125V8.625zM16.5 4.125c0-.621.504-1.125 1.125-1.125h2.25C20.496 3 21 3.504 21 4.125v15.75c0 .621-.504 1.125-1.125 1.125h-2.25a1.125 1.125 0 01-1.125-1.125V4.125z"/></svg>
         Metrics
       </a>

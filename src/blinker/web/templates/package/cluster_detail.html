@@ -3,7 +3,12 @@
 {% block nav_extra %}<span class="text-gray-400">/</span><a href="/packages/{{ package }}/clusters/{{ cluster.id }}" class="text-sm font-medium text-gray-600 dark:text-gray-300">Cluster #{{ cluster.id }}</a>{% endblock %}
 
 {% block content %}
-<div class="space-y-6">
+<div id="view-content" class="space-y-6">
+  <button hx-get="/packages/{{ package }}/view/clusters" hx-target="#view-content"
+          class="text-xs text-gray-500 hover:text-accent mb-1 inline-flex items-center gap-1">
+    <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10.5 19l-7-7m0 0l7-7m-7 7h18"/></svg>
+    Back to Clusters
+  </button>
   <!-- Header -->
   <div class="bg-panel-dark dark:bg-panel-dark bg-panel-light rounded  border border-edge-dark dark:border-edge-dark border-edge-light p-5">
     <div class="flex items-start justify-between">

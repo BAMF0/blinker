@@ -207,8 +207,13 @@ def dashboard(request: Request, package: str) -> HTMLResponse:
                 Bug.package == package, Bug.embedding_id.is_not(None)  # type: ignore[attr-defined]
             )
         ).one()
+        has_fetch_run = session.exec(
+            select(func.count(FetchRun.id)).where(  # type: ignore[arg-type]
+                FetchRun.package == package
+            )
+        ).one() if total_bugs == 0 and total_clusters == 0 else 1
 
-    if total_bugs == 0 and total_clusters == 0:
+    if total_bugs == 0 and total_clusters == 0 and not has_fetch_run:
         raise HTTPException(status_code=404, detail=f"No data found for package '{package}'")
 
     return templates.TemplateResponse(
@@ -564,6 +569,7 @@ def bug_detail_page(request: Request, package: str, bug_id: int) -> HTMLResponse
             "verdicts": verdict_dicts,
             "actions": action_dicts,
             "cluster_id": cluster_id,
+            "active_tab": "bugs",
         },
     )
 
@@ -683,6 +689,7 @@ def cluster_detail_page(request: Request, package: str, cluster_id: int) -> HTML
             "actions": [action_to_dict(a) for a in actions],
             "verdicts": [verdict_to_dict(v) for v in verdicts],
             "graph": {"nodes": nodes, "edges": edges},
+            "active_tab": "clusters",
         },
     )
 
@@ -722,7 +729,7 @@ def runs_page(request: Request, package: str) -> HTMLResponse:
     return templates.TemplateResponse(
         request=request,
         name="package/runs.html",
-        context={"package": package, "runs": all_runs},
+        context={"package": package, "runs": all_runs, "active_tab": "runs"},
     )
 
 
@@ -732,7 +739,7 @@ def metrics_page(request: Request, package: str) -> HTMLResponse:
     return templates.TemplateResponse(
         request=request,
         name="package/metrics.html",
-        context={"package": package, "metrics": metrics},
+        context={"package": package, "metrics": metrics, "active_tab": "metrics"},
     )
 
 

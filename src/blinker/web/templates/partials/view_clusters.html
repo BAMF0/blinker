@@ -3,7 +3,7 @@
   <div class="flex items-center justify-between gap-3 flex-wrap">
     <h2 class="text-sm font-semibold text-gray-200">Clusters</h2>
     <div class="flex items-center gap-2">
-      <select id="cluster-cat-filter" hx-get="/packages/{{ package }}/view/clusters" hx-trigger="change" hx-include="this"
+      <select id="cluster-cat-filter" name="category" hx-get="/packages/{{ package }}/view/clusters" hx-trigger="change" hx-include="#cluster-cat-filter, #cluster-sort"
               hx-target="#view-content" hx-swap="innerHTML"
               class="text-xs px-2 py-1.5 rounded bg-[#0b0b0d] border border-edge-dark text-gray-300">
         <option value="">All categories</option>
@@ -11,7 +11,7 @@
         <option value="{{ cat }}" {% if selected_category == cat %}selected{% endif %}>{{ cat }}</option>
         {% endfor %}
       </select>
-      <select id="cluster-sort" hx-get="/packages/{{ package }}/view/clusters" hx-trigger="change" hx-include="this"
+      <select id="cluster-sort" name="sort" hx-get="/packages/{{ package }}/view/clusters" hx-trigger="change" hx-include="#cluster-cat-filter, #cluster-sort"
               hx-target="#view-content" hx-swap="innerHTML"
               class="text-xs px-2 py-1.5 rounded bg-[#0b0b0d] border border-edge-dark text-gray-300">
         <option value="rank" {% if sort|default('rank') == 'rank' %}selected{% endif %}>Sort: Rank</option>
