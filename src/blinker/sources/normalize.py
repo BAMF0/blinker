@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+from datetime import datetime, timezone
 
 from sqlmodel import Session, select
 
@@ -67,7 +68,7 @@ def upsert_bug(session: Session, raw: RawBug) -> tuple[Bug, bool, bool]:
     existing.created_at = raw.created_at or existing.created_at
     existing.updated_at = raw.updated_at or existing.updated_at
     existing.content_hash = new_hash
-    existing.fetched_at = raw.updated_at or existing.fetched_at
+    existing.fetched_at = datetime.now(timezone.utc)
     # Content changed → the old vector is stale, force re-embed.
     if changed and existing.embedding_id is not None:
         existing.embedding_id = None

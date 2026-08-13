@@ -22,7 +22,8 @@
     }
   </script>
   <script src="https://unpkg.com/htmx.org@2.0.4"></script>
-  <script src="https://unpkg.com/htmx-ext-sse@2.3.0/sse.js"></script>
+  <script src="https://unpkg.com/htmx-ext-sse@2.2.4/sse.js"></script>
+  <script src="https://unpkg.com/htmx-ext-json-enc@2.0.1/json-enc.js"></script>
   <script defer src="https://unpkg.com/alpinejs@3.14.8/dist/cdn.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
   <script src="https://unpkg.com/vis-network@9.1.9/standalone/umd/vis-network.min.js"></script>
@@ -48,10 +49,13 @@
           {% block nav_extra %}{% endblock %}
         </div>
         <div class="flex items-center space-x-2">
+          {# Active-run indicator: polls every 15s, hidden when idle #}
+          <span hx-get="/api/active-runs/badge" hx-trigger="load, every 15s" hx-swap="innerHTML"></span>
           {% block nav_actions %}{% endblock %}
+          <a href="/status" class="text-xs text-gray-500 hover:text-accent px-2">Status</a>
           <button @click="darkMode = !darkMode"
                   class="p-1.5 rounded hover:bg-edge-dark dark:hover:bg-edge-dark hover:bg-gray-100 text-gray-400"
-                  title="Toggle theme">
+                  title="Toggle theme" aria-label="Toggle theme">
             <svg x-show="!darkMode" class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21.752 15.002A9.718 9.718 0 0118 15.75c-5.385 0-9.75-4.365-9.75-9.75 0-1.33.266-2.597.748-3.752A9.753 9.753 0 003 11.25C3 16.635 7.365 21 12.75 21a9.753 9.753 0 009.002-5.998z"/></svg>
             <svg x-show="darkMode" class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 3v2.25m6.364.386l-1.591 1.591M21 12h-2.25m-.386 6.364l-1.591-1.591M12 18.75V21m-4.773-4.227l-1.591 1.591M5.25 12H3m4.227-4.773L5.636 5.636M15.75 12a3.75 3.75 0 11-7.5 0 3.75 3.75 0 017.5 0z"/></svg>
           </button>
@@ -116,7 +120,19 @@
   </main>
 
   <div x-data="{ toasts: [] }"
-       x-init="window.addEventListener('blinker:toast', e => { toasts.push({...e.detail, id: Date.now()}); setTimeout(() => toasts = toasts.filter(t => t.id !== e.detail.id || Date.now()), 4000) })"
+       x-init="
+         window.addEventListener('blinker:toast', e => {
+           const t = {...e.detail, id: Date.now() + Math.random()};
+           toasts.push(t);
+           setTimeout(() => toasts = toasts.filter(x => x.id !== t.id), 5000);
+         });
+         document.body.addEventListener('htmx:responseError', e => {
+           const t = {id: Date.now() + Math.random(), type: 'error',
+                      msg: 'Request failed (' + e.detail.xhr.status + '): ' + (e.detail.xhr.responseText || '').slice(0, 120)};
+           toasts.push(t);
+           setTimeout(() => toasts = toasts.filter(x => x.id !== t.id), 6000);
+         });
+       "
        class="fixed bottom-4 right-4 z-50 space-y-2" x-cloak>
     <template x-for="t in toasts" :key="t.id">
       <div :class="t.type === 'error' ? 'bg-red-600' : t.type === 'success' ? 'bg-green-600' : 'bg-accent'"

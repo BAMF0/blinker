@@ -3,6 +3,11 @@
 The list endpoint is fetched directly so pages can be retrieved concurrently.
 PyGithub is no longer used for iteration; the repo is still validated via a
 lightweight API call on first fetch.
+
+Transient HTTP failures (429/5xx/network) are retried with Retry-After-aware
+backoff. If any page still fails after retries, the fetch raises so the run is
+marked failed and the incremental cursor is NOT advanced — silently skipping
+pages would permanently drop issues.
 """
 from __future__ import annotations
 
@@ -16,6 +21,7 @@ import httpx
 
 from blinker.models.bug import BugSource as BugSourceEnum, BugStatus
 from blinker.sources.base import RawBug
+from blinker.utils.http import http_retry
 
 log = logging.getLogger(__name__)
 
@@ -62,6 +68,7 @@ class GitHubSource:
             since = since.replace(tzinfo=timezone.utc)
         return since.isoformat().replace("+00:00", "Z")
 
+    @http_retry(attempts=4)
     def _validate_repo(self, upstream_repo: str) -> None:
         """Lightweight check that the repo exists and we can reach the API."""
         url = f"{_GITHUB_API_BASE}/repos/{upstream_repo}"
@@ -70,6 +77,7 @@ class GitHubSource:
             raise ValueError(f"GitHub repo not found: {upstream_repo}")
         response.raise_for_status()
 
+    @http_retry(attempts=5)
     def _fetch_page(
         self,
         upstream_repo: str,
@@ -104,7 +112,14 @@ class GitHubSource:
             updated_at=_parse_dt(issue.get("updated_at")),
         )
 
-    def _fetch_page_url(self, url: str) -> tuple[list[dict[str, Any]], str | None] | None:
+    @http_retry(attempts=5)
+    def _get_issues_page(self, url: str, params: dict[str, Any]) -> httpx.Response:
+        response = httpx.get(url, params=params, headers=self._headers, timeout=60.0)
+        response.raise_for_status()
+        return response
+
+    @http_retry(attempts=5)
+    def _fetch_page_url(self, url: str) -> tuple[list[dict[str, Any]], str | None]:
         """Fetch a single URL and return (json, next_url)."""
         response = httpx.get(url, headers=self._headers, timeout=60.0)
         response.raise_for_status()
@@ -141,8 +156,7 @@ class GitHubSource:
 
         # Fetch page 1 directly so we can inspect the Link header for pagination.
         url = f"{_GITHUB_API_BASE}/repos/{upstream_repo}/issues"
-        response = httpx.get(url, params={**params, "page": 1}, headers=self._headers, timeout=60.0)
-        response.raise_for_status()
+        response = self._get_issues_page(url, {**params, "page": 1})
         page1 = response.json()
         for issue in page1:
             if "pull_request" in issue:
@@ -159,7 +173,10 @@ class GitHubSource:
                 self.fetch_workers,
             )
 
-            # Fetch remaining pages in parallel.
+            # Fetch remaining pages in parallel. A page that still fails after
+            # retries is collected and turns the whole fetch into a failure so
+            # the incremental cursor is not advanced past the hole.
+            failed_pages: list[int] = []
             with ThreadPoolExecutor(max_workers=self.fetch_workers) as executor:
                 futures = {
                     executor.submit(self._fetch_page, upstream_repo, params, page): page
@@ -171,11 +188,17 @@ class GitHubSource:
                         issues = future.result()
                     except Exception:
                         log.exception("failed to fetch GitHub page %d", page)
+                        failed_pages.append(page)
                         continue
                     for issue in issues:
                         if "pull_request" in issue:
                             continue
                         yield self._parse_issue(issue, package, upstream_repo)
+            if failed_pages:
+                raise RuntimeError(
+                    f"GitHub fetch incomplete for {upstream_repo}: "
+                    f"pages {sorted(failed_pages)} failed after retries"
+                )
             return
 
         # The issues endpoint doesn't always provide a rel="last" URL, so fall
@@ -183,14 +206,11 @@ class GitHubSource:
         next_url = _next_url_from_link(response.headers.get("link"))
         while next_url:
             log.debug("following GitHub next page: %s", next_url)
-            response = httpx.get(next_url, headers=self._headers, timeout=60.0)
-            response.raise_for_status()
-            issues = response.json()
+            issues, next_url = self._fetch_page_url(next_url)
             for issue in issues:
                 if "pull_request" in issue:
                     continue
                 yield self._parse_issue(issue, package, upstream_repo)
-            next_url = _next_url_from_link(response.headers.get("link"))
 
 
 def _parse_dt(value: Any) -> datetime | None:

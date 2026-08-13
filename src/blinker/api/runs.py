@@ -28,6 +28,15 @@ def _get_executor() -> ThreadPoolExecutor:
     return _executor
 
 
+def shutdown_executor() -> None:
+    """Shut down the thread pool on app shutdown (cancel queued runs)."""
+    global _executor
+    with _lock:
+        if _executor is not None:
+            _executor.shutdown(wait=False, cancel_futures=True)
+            _executor = None
+
+
 @dataclass(slots=True)
 class RunState:
     """In-memory tracking of a background pipeline run."""

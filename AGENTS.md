@@ -1,7 +1,7 @@
 # Agent Guide for blinker
 
 ## Project overview
-`blinker` is a Python CLI + FastAPI web app that centralizes bug status for a single Ubuntu source package. It fetches bugs from Launchpad and a GitHub upstream repo, embeds them in Qdrant, detects likely duplicates via vector similarity + an LLM judge, clusters duplicates with Union-Find, and ranks/categorizes the clusters.
+`blinker` is a Python CLI + FastAPI web app that centralizes bug status for a single Ubuntu source package. It fetches bugs from Launchpad and a GitHub upstream repo, embeds them in Qdrant, detects likely duplicates via vector similarity + an LLM judge, clusters duplicates with Union-Find, and ranks/categorizes the clusters. A daemon mode (`blinker daemon`) periodically re-runs the pipeline for tracked packages.
 
 ## Tech stack
 - Python 3.12+, managed with `uv`
@@ -43,6 +43,8 @@ uv run pytest
 8. `uv run blinker report -p <package>`
 9. `uv run blinker serve`
 
+Or run it unattended: `uv run blinker daemon` (see Daemon mode below).
+
 ## Important constraints and preferences
 - **Never delete `blinker.db`**. Tests use temporary DBs; production data lives in `./blinker.db`.
 - **Never auto-accept a duplicate without LLM verification** (except the high-score auto-accept path, which applies to both k-NN cosine and blocking lexical scores ≥ 0.90). The lexical similarity gate only rejects obvious mismatches.
@@ -58,6 +60,14 @@ uv run pytest
 - **ML classifier** (logistic regression, 14 features) auto-trains on historical `pair_verdicts` + Launchpad `duplicate_of` links at the start of each dedup run when ≥50 verdicts exist. No separate training command or model files. Auto-accepts P>0.85, auto-rejects P<0.15.
 - **Adversarial audit** (`dedup audit`) evaluates clusters (finds false positives) and rejected pairs (finds false negatives). Corrected labels are written to `pair_verdicts` and per-package thresholds are adjusted in `package_thresholds`. Use `--fix` to remove false-positive cluster members.
 - **`dedup scan`** is CPU-only (no LLM, no API key required); **`dedup verify`** runs LLM verification + clustering; **`dedup`** (bare) runs both in sequence.
+- **Unified run records**: every stage (fetch/embed/scan/verify/classify/actions/audit) writes a `pipeline_runs` row via `blinker/runs.py` (`create_run`/`complete_run`/`update_run_counters`). The legacy `fetch_runs`/`dedup_runs` tables are read-only history; the GitHub incremental cursor reads both (max `started_at` wins).
+- **Run locks**: `run_locks` rows (unique per `(package, stage)`) coordinate daemon/web/CLI runs. Web triggers return 409 when a stage is locked; the daemon skips silently. Locks expire after 6h so crashes can't deadlock a stage.
+- **Heartbeats + reaper**: long stages keep `PipelineRun.heartbeat_at` fresh via `RunHeartbeat` (background thread). At startup, `reap_stale_runs()` fails runs with a heartbeat older than 10 minutes.
+- **Daemon mode**: `blinker daemon` ticks every `DAEMON_TICK_SECONDS` (30s) over enabled `packages` rows: fetch+embed on `fetch_interval_minutes`, scan (or full verify when `verify_enabled`) on `scan_interval_minutes`, then classify/actions when enabled. LLM stages are opt-in per package (`verify_enabled`/`classify_enabled`/`actions_enabled`, all default False). Manage via `blinker packages add/list/remove/enable/disable` or the dashboard Schedule panel. SIGTERM/SIGINT → graceful stop after the in-flight batch.
+- **LLM cost gating**: `classify_and_rank` skips clusters whose `classification_hash` (member ids + content hashes) is unchanged unless `force=True`; `generate_actions` computes candidate hashes *before* LLM refinement and skips the LLM call when all stored hashes match. This makes scheduled re-runs affordable.
+- **Fetch failure semantics**: GitHub page fetches retry 429/5xx with Retry-After-aware backoff (`blinker/utils/http.py`); a page that still fails fails the whole run so the incremental cursor is never advanced past a hole. Launchpad per-task lazy attribute access retries transient errors.
+- **Deterministic Qdrant point ids** (`point_id_for_bug`, uuid5 of bug id) make re-embeds idempotent — a crash between Qdrant upsert and SQLite commit can't strand a bug with a zombie `embedding_id`.
+- **SQLite runs in WAL mode** with `busy_timeout=5000` (event listener in `db.py`) so daemon + web + CLI can overlap. Adding a new column to an existing `blinker.db` requires a migration; add it to `src/blinker/db.py::_migrate_db()` rather than relying on `SQLModel.metadata.create_all()`. Table-rebuild example: the `suggested_actions` unique-constraint fix (now includes `bug_id`).
 - **Dedup scopes:** `all` compares every embedded bug (no cluster awareness on first run), `cross` compares across trackers ( Launchpad ↔ GitHub) using source-specific clusters as representatives, and `within` compares only unclustered bugs inside a single `--source`. Use `--scope` instead of the deprecated `--cross-source-only`.
 - Default dedup batch size is **10**.
 - Default `--min-title-similarity` is **0.30**.
@@ -92,9 +102,16 @@ uv run pytest
 - `src/blinker/actions/agent.py` — Pydantic-AI agent for refining rule candidates. Mirrors the classify agent wiring.
 - `src/blinker/actions/pipeline.py` — actions orchestrator: rules → LLM refinement → persistence with content-hash invalidation. Mirrors the classify pipeline's per-cluster session pattern.
 - `src/blinker/models/action.py` — `SuggestedAction` table with status tracking and content-hash invalidation.
+- `src/blinker/models/pipeline_run.py` — unified run record for all stages (status, trigger, heartbeat, JSON counters).
+- `src/blinker/models/tracked_package.py` — `TrackedPackage` schedule config + package/repo name validation (`validate_package_name`, `validate_upstream_repo`).
+- `src/blinker/models/run_lock.py` — DB-backed per-(package, stage) leases with TTL + stale reclaim.
+- `src/blinker/runs.py` — shared run bookkeeping: `create_run`/`complete_run`/`update_run_counters`/`reap_stale_runs`/`RunHeartbeat`.
+- `src/blinker/logs.py` — plain/JSON logging setup (`configure_logging`) + `with_context` LoggerAdapter.
+- `src/blinker/daemon/scheduler.py` — `DaemonScheduler`: tick loop, due logic (last success + interval), per-stage lock + heartbeat, signal handling.
+- `src/blinker/utils/http.py` — shared tenacity policy for transient HTTP failures (Retry-After aware). `_WAIT_SCALE=0` in tests.
 - `src/blinker/utils/text.py` — shared apport stripping + traceback extraction (used by both `dedup/prefilter.py` and `actions/rules.py`).
 - `src/blinker/ui.py` — quiet-mode state and Rich progress-bar helpers.
-- `src/blinker/api/main.py` — FastAPI app: JSON API, HTML routes, HTMX partials, SSE streaming. Root `/` is a package index; dashboards at `/packages/<package>`. Bug detail at `/packages/<package>/bugs/<id>`. Cluster detail at `/packages/<package>/clusters/<id>`. Runs at `/packages/<package>/runs`. Metrics at `/packages/<package>/metrics`. Actions API at `/api/packages/{package}/actions`. Workflow triggers at `/api/packages/{package}/{fetch,embed,dedup,classify,actions}`. View partials at `/packages/{package}/view/{overview,bugs,clusters,actions}` (HTMX tab swaps). Add package at `POST /packages/add`.
+- `src/blinker/api/main.py` — FastAPI app: JSON API, HTML routes, HTMX partials, SSE streaming. Root `/` is a package index; dashboards at `/packages/<package>`. Bug detail at `/packages/<package>/bugs/<id>`. Cluster detail at `/packages/<package>/clusters/<id>`. Runs at `/packages/<package>/runs` (+ `/runs/<id>` detail). Metrics at `/packages/<package>/metrics`. System status at `/status` (+ `/api/status`). Actions API at `/api/packages/{package}/actions`. Workflow triggers at `/api/packages/{package}/{fetch,embed,dedup,classify,actions}` (all lock-guarded, all write `pipeline_runs`, all return an `HX-Trigger: blinker:runStarted` header the overview page uses to connect SSE). Schedule panel endpoints at `/packages/{package}/schedule` (GET/POST). Active-run badge at `/api/active-runs/badge`. View partials at `/packages/{package}/view/{overview,bugs,clusters,actions}` (HTMX tab swaps). Add package at `POST /packages/add`.
 - `src/blinker/api/serializers.py` — centralized dict builders for all models (bug_to_dict, cluster_to_dict, action_to_dict, verdict_to_dict, fetch_run_to_dict, dedup_run_to_dict, thresholds_to_dict).
 - `src/blinker/api/runs.py` — background task runner using ThreadPoolExecutor. Tracks active runs via RunRegistry singleton.
 - `src/blinker/web/templates/base.html` — shared layout with Tailwind CSS (Grafana-inspired dark theme), HTMX, Alpine.js, Chart.js, vis-network (all via CDN, no npm build step). Dark mode toggle (defaults to dark, persisted via localStorage). Tab bar with SVG icons (inline Heroicons). HTMX-driven tab switching via `#view-content` swap target.
@@ -112,6 +129,8 @@ uv run pytest
 | `QDRANT_API_KEY` | no | — | For hosted Qdrant. |
 | `SQLITE_PATH` | no | `./blinker.db` | SQLite database path. |
 | `LOG_LEVEL` | no | `INFO` | Logging level. |
+| `LOG_FORMAT` | no | `plain` | `json` for structured logs (systemd/journald). |
+| `DAEMON_TICK_SECONDS` | no | `30` | Seconds between daemon scheduler ticks. |
 | `DEDUP_CONFIDENCE_THRESHOLD` | no | `0.7` | Min LLM confidence to merge a pair into a cluster. |
 | `DEDUP_TOP_K` | no | `15` | k-NN neighbors per bug during candidate generation. |
 | `DEDUP_MIN_TFIDF_SIMILARITY` | no | `0.25` | TF-IDF cosine gate threshold (title/body/traceback). |
@@ -131,6 +150,7 @@ uv run pytest
 ## Deployment notes
 - The production artifact is the Python package plus a Qdrant instance and a persistent `SQLITE_PATH` volume.
 - `docker compose up -d qdrant` is the simplest local/CI Qdrant setup.
+- Example user systemd units live in `deploy/` (`blinker-daemon.service`, `blinker-web.service`) — adjust `WorkingDirectory`/`EnvironmentFile` paths, then `systemctl --user enable --now blinker-daemon`. They set `LOG_FORMAT=json` for journald.
 - The FastAPI server runs single-process by default; scale horizontally if needed, with a shared SQLite file on a single node or a proper database for multi-node deployments.
 - Back up `blinker.db` before schema migrations; SQLModel auto-creates tables but does not migrate.
 - Keep `.env` out of version control; it contains secrets.

@@ -1,0 +1,64 @@
+<div id="runs-table-wrapper">
+  <table class="min-w-full divide-y divide-edge-dark dark:divide-edge-dark divide-edge-light">
+    <thead>
+      <tr class="border-b border-edge-dark dark:border-edge-dark border-edge-light">
+        <th class="px-3 py-2 text-left text-[10px] font-medium text-gray-500 uppercase tracking-wider">ID</th>
+        <th class="px-3 py-2 text-left text-[10px] font-medium text-gray-500 uppercase tracking-wider">Stage</th>
+        <th class="px-3 py-2 text-left text-[10px] font-medium text-gray-500 uppercase tracking-wider">Trigger</th>
+        <th class="px-3 py-2 text-left text-[10px] font-medium text-gray-500 uppercase tracking-wider">Status</th>
+        <th class="px-3 py-2 text-left text-[10px] font-medium text-gray-500 uppercase tracking-wider">Started</th>
+        <th class="px-3 py-2 text-left text-[10px] font-medium text-gray-500 uppercase tracking-wider">Finished</th>
+        <th class="px-3 py-2 text-left text-[10px] font-medium text-gray-500 uppercase tracking-wider">Counters</th>
+        <th class="px-3 py-2 text-left text-[10px] font-medium text-gray-500 uppercase tracking-wider">Error</th>
+      </tr>
+    </thead>
+    <tbody class="divide-y divide-edge-dark dark:divide-edge-dark divide-edge-light">
+      {% for run in runs %}
+      <tr class="hover:bg-[#1e1f23]">
+        <td class="px-3 py-2 text-xs">
+          {% if run.trigger %}
+          <a href="/packages/{{ package }}/runs/{{ run.id }}" class="text-accent hover:underline">{{ run.id }}</a>
+          {% else %}
+          <span class="text-gray-500">{{ run.id }}</span>
+          {% endif %}
+        </td>
+        <td class="px-3 py-2 text-xs">
+          {% set stage = run.stage or run.type %}
+          {% if stage == 'fetch' %}<span class="text-blue-400">fetch{% if run.source %} · {{ run.source }}{% endif %}</span>
+          {% elif stage == 'embed' %}<span class="text-teal-400">embed</span>
+          {% elif stage == 'scan' %}<span class="text-blue-400">scan</span>
+          {% elif stage == 'verify' %}<span class="text-green-400">verify</span>
+          {% elif stage == 'classify' %}<span class="text-purple-400">classify</span>
+          {% elif stage == 'actions' %}<span class="text-yellow-400">actions</span>
+          {% elif stage == 'audit' %}<span class="text-yellow-400">audit</span>
+          {% elif run.stage %}<span class="text-gray-400">{{ run.stage }}</span>
+          {% elif run.scope %}<span class="text-gray-400">{{ run.type }} · {{ run.scope }}</span>
+          {% else %}<span class="text-gray-400">{{ run.type }}</span>{% endif %}
+        </td>
+        <td class="px-3 py-2 text-xs text-gray-500">{{ run.trigger or "cli" }}</td>
+        <td class="px-3 py-2 text-xs">
+          {% if run.status == 'completed' %}<span class="inline-block w-1.5 h-1.5 rounded-full bg-green-500 mr-1.5"></span><span class="text-gray-400">completed</span>
+          {% elif run.status == 'running' %}<span class="inline-block w-1.5 h-1.5 rounded-full bg-blue-500 mr-1.5 animate-pulse"></span><span class="text-gray-300">running</span>
+          {% elif run.status == 'failed' %}<span class="inline-block w-1.5 h-1.5 rounded-full bg-red-500 mr-1.5"></span><span class="text-red-400">failed</span>
+          {% elif run.status == 'interrupted' %}<span class="inline-block w-1.5 h-1.5 rounded-full bg-yellow-500 mr-1.5"></span><span class="text-yellow-400">interrupted</span>
+          {% else %}<span class="text-gray-400">{{ run.status }}</span>{% endif %}
+        </td>
+        <td class="px-3 py-2 text-xs text-gray-500">{{ run.started_at[:19].replace('T', ' ') if run.started_at else "—" }}</td>
+        <td class="px-3 py-2 text-xs text-gray-500">{{ run.finished_at[:19].replace('T', ' ') if run.finished_at else (run.started_at and "…" or "—") }}</td>
+        <td class="px-3 py-2 text-xs text-gray-500">
+          {% if run.counters %}
+            {% for k, v in run.counters.items() %}{{ k.replace('_', ' ') }}={{ v }}{{ ", " if not loop.last }}{% endfor %}
+          {% elif run.type == 'fetch' %}
+            {{ run.bugs_fetched or 0 }} fetched, {{ run.bugs_created or 0 }} new
+          {% elif run.type == 'dedup' %}
+            {{ run.candidates_total or 0 }} cand, {{ run.verified_count or 0 }} verified, {{ run.reused_count or 0 }} reused
+          {% else %}—{% endif %}
+        </td>
+        <td class="px-3 py-2 text-xs text-red-400 max-w-xs truncate" title="{{ run.error or '' }}">{{ run.error or "" }}</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="8" class="px-3 py-6 text-xs text-gray-500 text-center">No runs recorded yet.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>

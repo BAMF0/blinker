@@ -23,6 +23,9 @@ class Cluster(SQLModel, table=True):
     subcategory: str | None = None
     rank_score: float = Field(default=0.0, index=True)
     rank_basis: str | None = None  # short rationale text from agent
+    # Fingerprint of member ids + content hashes at last classification.
+    # classify skips the LLM when this is unchanged (unless --force).
+    classification_hash: str | None = None
 
 
 class ClusterMembership(SQLModel, table=True):

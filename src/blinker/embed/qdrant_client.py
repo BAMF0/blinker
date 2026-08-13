@@ -1,8 +1,12 @@
 """Qdrant vector store: collection lifecycle, upsert, k-NN search, delete.
 
 Wraps :mod:`qdrant_client` so the rest of the app talks to one class. Point
-ids are the SQL ``bugs.id`` (cast to string). Payload carries ``bug_id``,
-``source``, ``package``, ``title``, ``content_hash``, ``updated_at``.
+ids are deterministic ``uuid5(bug_id)`` values (existing rows keep whatever
+id is stored in ``bugs.embedding_id``). Deterministic ids make re-embeds
+idempotent: a crash between the Qdrant upsert and the SQLite commit can never
+leave a zombie ``embedding_id`` pointing at a deleted point. Payload carries
+``bug_id``, ``source``, ``package``, ``title``, ``content_hash``,
+``updated_at``.
 """
 from __future__ import annotations
 
@@ -21,6 +25,13 @@ log = logging.getLogger(__name__)
 
 COLLECTION = "bugs"
 _DISTANCE = qm.Distance.COSINE
+
+_POINT_NAMESPACE = uuid.uuid5(uuid.NAMESPACE_URL, "https://blinker/points")
+
+
+def point_id_for_bug(bug_id: int) -> str:
+    """Deterministic Qdrant point id for a bug (idempotent re-embeds)."""
+    return str(uuid.uuid5(_POINT_NAMESPACE, f"bug:{bug_id}"))
 
 
 @dataclass(slots=True)
@@ -103,7 +114,7 @@ class QdrantStore:
 
     def upsert_bug(self, bug: Bug, vector: Vector) -> None:
         """Insert/overwrite one bug point. ``bug.embedding_id`` is (re)assigned."""
-        point_id = bug.embedding_id or str(uuid.uuid4())
+        point_id = bug.embedding_id or point_id_for_bug(bug.id)  # type: ignore[arg-type]
         self._client.upsert(
             collection_name=self.collection,
             points=[
@@ -129,7 +140,7 @@ class QdrantStore:
             return
         points = []
         for bug, vec in items:
-            point_id = bug.embedding_id or str(uuid.uuid4())
+            point_id = bug.embedding_id or point_id_for_bug(bug.id)  # type: ignore[arg-type]
             bug.embedding_id = point_id
             points.append(
                 qm.PointStruct(

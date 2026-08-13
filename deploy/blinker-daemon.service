@@ -1,0 +1,25 @@
+[Unit]
+Description=blinker daemon (periodic bug fetch/dedup scheduler)
+Documentation=https://github.com/bamf0/blinker
+After=network-online.target docker.service
+Wants=network-online.target
+# Qdrant must be up for embed/dedup stages (docker compose up -d qdrant).
+RequiresMountsFor=%h/Projects/Personal/code/blinker
+
+[Service]
+Type=simple
+# Adjust these to your install:
+WorkingDirectory=%h/Projects/Personal/code/blinker
+EnvironmentFile=-%h/Projects/Personal/code/blinker/.env
+ExecStart=%h/Projects/Personal/code/blinker/.venv/bin/blinker daemon
+Restart=on-failure
+RestartSec=10
+# Graceful stop: SIGTERM (default) sets the scheduler's stop flag; it exits
+# after the current stage finishes its in-flight batch.
+TimeoutStopSec=120
+# Structured logs into journald (view: journalctl --user-unit blinker-daemon -f)
+Environment=LOG_FORMAT=json
+SyslogIdentifier=blinker-daemon
+
+[Install]
+WantedBy=default.target

@@ -16,6 +16,8 @@ if TYPE_CHECKING:
     from blinker.models.fetch_run import FetchRun
     from blinker.models.pair_verdict import PairVerdict
     from blinker.models.package_thresholds import PackageThresholds
+    from blinker.models.pipeline_run import PipelineRun
+    from blinker.models.tracked_package import TrackedPackage
 
 
 def _iso(dt: object | None) -> str | None:
@@ -162,6 +164,47 @@ def dedup_run_to_dict(r: DedupRun) -> dict[str, object]:
         "status": r.status,
         "error": r.error,
         "stage": r.stage,
+    }
+
+
+def pipeline_run_to_dict(r: PipelineRun) -> dict[str, object]:
+    counters = r.get_counters()
+    return {
+        "id": r.id,
+        "type": r.stage,  # stage doubles as the display "type"
+        "stage": r.stage,
+        "package": r.package,
+        "source": r.source,
+        "scope": r.scope,
+        "trigger": r.trigger,
+        "started_at": _iso(r.started_at),
+        "finished_at": _iso(r.finished_at),
+        "heartbeat_at": _iso(r.heartbeat_at),
+        "status": r.status,
+        "error": r.error,
+        "counters": counters,
+        # Flattened counters for templates that expect the legacy field names.
+        "bugs_fetched": counters.get("bugs_fetched", 0),
+        "bugs_created": counters.get("bugs_created", 0),
+        "candidates_total": counters.get("candidates_total", 0),
+        "verified_count": counters.get("verified_count", 0),
+        "reused_count": counters.get("reused_count", 0),
+    }
+
+
+def tracked_package_to_dict(p: TrackedPackage) -> dict[str, object]:
+    return {
+        "id": p.id,
+        "name": p.name,
+        "upstream_repo": p.upstream_repo,
+        "enabled": p.enabled,
+        "fetch_interval_minutes": p.fetch_interval_minutes,
+        "scan_interval_minutes": p.scan_interval_minutes,
+        "verify_enabled": p.verify_enabled,
+        "classify_enabled": p.classify_enabled,
+        "actions_enabled": p.actions_enabled,
+        "created_at": _iso(p.created_at),
+        "updated_at": _iso(p.updated_at),
     }
 
 

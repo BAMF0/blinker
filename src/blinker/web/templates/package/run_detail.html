@@ -1,0 +1,65 @@
+{% extends "base.html" %}
+{% block title %}Run {{ run.id }} — {{ package }}{% endblock %}
+
+{% block content %}
+<div class="space-y-4">
+  <div class="flex items-center justify-between">
+    <h2 class="text-sm font-semibold text-gray-200">
+      Run #{{ run.id }} — {{ run.stage }}
+      {% if run.source %}<span class="text-gray-500">· {{ run.source }}</span>{% endif %}
+      {% if run.scope %}<span class="text-gray-500">· scope {{ run.scope }}</span>{% endif %}
+    </h2>
+    <a href="/packages/{{ package }}/runs" class="text-xs text-accent hover:underline">&larr; All runs</a>
+  </div>
+
+  <div class="bg-panel-dark dark:bg-panel-dark bg-panel-light border border-edge-dark dark:border-edge-dark border-edge-light rounded p-4">
+    <dl class="grid grid-cols-2 sm:grid-cols-4 gap-4 text-xs">
+      <div>
+        <dt class="text-gray-500 uppercase tracking-wider text-[10px]">Status</dt>
+        <dd class="mt-1">
+          {% if run.status == 'completed' %}<span class="text-green-400">completed</span>
+          {% elif run.status == 'running' %}<span class="text-blue-400">running</span>
+          {% elif run.status == 'failed' %}<span class="text-red-400">failed</span>
+          {% else %}<span class="text-yellow-400">{{ run.status }}</span>{% endif %}
+        </dd>
+      </div>
+      <div>
+        <dt class="text-gray-500 uppercase tracking-wider text-[10px]">Trigger</dt>
+        <dd class="mt-1 text-gray-300">{{ run.trigger or "cli" }}</dd>
+      </div>
+      <div>
+        <dt class="text-gray-500 uppercase tracking-wider text-[10px]">Started</dt>
+        <dd class="mt-1 text-gray-300">{{ (run.started_at[:19].replace('T', ' ')) if run.started_at else "—" }}</dd>
+      </div>
+      <div>
+        <dt class="text-gray-500 uppercase tracking-wider text-[10px]">Finished</dt>
+        <dd class="mt-1 text-gray-300">{{ (run.finished_at[:19].replace('T', ' ')) if run.finished_at else "—" }}</dd>
+      </div>
+    </dl>
+
+    {% if run.counters %}
+    <h3 class="text-[10px] text-gray-500 uppercase tracking-wider mt-5 mb-2">Counters</h3>
+    <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
+      {% for k, v in run.counters.items() %}
+      <div class="bg-[#0b0b0d] border border-edge-dark rounded p-2.5">
+        <p class="text-[10px] text-gray-500">{{ k.replace('_', ' ') }}</p>
+        <p class="text-base font-semibold text-gray-200">{{ v }}</p>
+      </div>
+      {% endfor %}
+    </div>
+    {% endif %}
+
+    {% if run.error %}
+    <h3 class="text-[10px] text-gray-500 uppercase tracking-wider mt-5 mb-2">Error</h3>
+    <pre class="text-xs text-red-300 bg-[#0b0b0d] border border-red-900/40 rounded p-3 whitespace-pre-wrap">{{ run.error }}</pre>
+    {% endif %}
+
+    {% if run.status == 'running' %}
+    <div class="mt-4" hx-ext="sse" sse-connect="/api/packages/{{ package }}/runs/{{ run.id }}/stream"
+         sse-swap="progress" sse-close="complete">
+      <p class="text-xs text-gray-500">Streaming live progress…</p>
+    </div>
+    {% endif %}
+  </div>
+</div>
+{% endblock %}

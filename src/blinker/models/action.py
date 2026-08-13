@@ -40,10 +40,16 @@ class SuggestedAction(SQLModel, table=True):
 
     __tablename__ = "suggested_actions"
     __table_args__ = (
+        # bug_id is part of the identity: bug-scoped actions (REQUEST_INFO)
+        # can legitimately appear several times per cluster (one per bug).
+        # Note: SQLite treats NULLs as distinct, so the application-level
+        # upsert in actions/pipeline.py is the real dedup mechanism for
+        # cluster-scoped rows; this constraint is the backstop.
         UniqueConstraint(
             "package",
             "cluster_id",
             "action_type",
+            "bug_id",
             name="uq_action_package_cluster_type",
         ),
     )

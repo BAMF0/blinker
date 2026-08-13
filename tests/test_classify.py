@@ -216,10 +216,20 @@ def test_classify_rerun_not_skipped_after_scoped_dedup(monkeypatch, db_session):
     assert bugs[1].cluster_id == pkg_a_cluster.id
     assert bugs[2].cluster_id == pkg_a_cluster.id
 
-    # Re-running classify on package A must not skip the old cluster.
+    # Package A bugs must still have their cluster_id set.
+    bugs = {b.id: b for b in db_session.exec(select(Bug))}
+    assert bugs[1].cluster_id == pkg_a_cluster.id
+    assert bugs[2].cluster_id == pkg_a_cluster.id
+
+    # Re-running classify on package A skips the unchanged cluster (hash gate),
+    # and force=True still re-classifies it — proving the cluster was not
+    # broken by the scoped dedup run on package B.
     categorized2, skipped2 = classify_and_rank(settings, package="pkgA")
-    assert categorized2 == 1
-    assert skipped2 == 0
+    assert categorized2 == 0
+    assert skipped2 == 1
+    categorized3, skipped3 = classify_and_rank(settings, package="pkgA", force=True)
+    assert categorized3 == 1
+    assert skipped3 == 0
 
 
 def test_classify_rerun_updates_existing_categorization(monkeypatch, db_session):
@@ -248,9 +258,10 @@ def test_classify_rerun_updates_existing_categorization(monkeypatch, db_session)
     settings = Settings()  # type: ignore[call-arg]
     classify_and_rank(settings, package="foo")
 
-    # Second run with a different category.
+    # Second run with a different category (force, since content is unchanged
+    # and the hash gate would otherwise skip the LLM call).
     _patch_pipeline(monkeypatch, db_session, category="Other")
-    categorized, skipped = classify_and_rank(settings, package="foo")
+    categorized, skipped = classify_and_rank(settings, package="foo", force=True)
     assert categorized == 1
     assert skipped == 0
 

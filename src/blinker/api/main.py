@@ -13,12 +13,13 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 from collections import defaultdict
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from fastapi import FastAPI, Form, HTTPException, Query, Request
+from fastapi import FastAPI, Form, HTTPException, Query, Request, Response
 from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -31,7 +32,9 @@ from blinker.api.serializers import (
     cluster_to_dict,
     dedup_run_to_dict,
     fetch_run_to_dict,
+    pipeline_run_to_dict,
     thresholds_to_dict,
+    tracked_package_to_dict,
     verdict_to_dict,
 )
 from blinker.config import get_settings
@@ -44,6 +47,12 @@ from blinker.models.dedup_run import DedupRun
 from blinker.models.fetch_run import FetchRun
 from blinker.models.pair_verdict import PairVerdict
 from blinker.models.package_thresholds import PackageThresholds
+from blinker.models.pipeline_run import PipelineRun
+from blinker.models.tracked_package import (
+    TrackedPackage,
+    validate_package_name,
+    validate_upstream_repo,
+)
 
 log = logging.getLogger(__name__)
 
@@ -52,8 +61,15 @@ log = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):  # noqa: ARG001
+    from blinker.runs import reap_stale_runs
+
     init_db()
+    reap_stale_runs()
     yield
+    # Shutdown: don't leave queued background runs hanging.
+    from blinker.api.runs import shutdown_executor
+
+    shutdown_executor()
 
 
 app = FastAPI(
@@ -158,11 +174,53 @@ def index(request: Request) -> HTMLResponse:
             )
             .all()
         )
+        # Packages are known from tracked rows, any run history, or data —
+        # a freshly-added package with 0 bugs must still show up.
+        tracked_rows = list(session.exec(select(TrackedPackage)).all())
+        for t in tracked_rows:
+            session.refresh(t)
+            session.expunge(t)
+        tracked = {t.name: t for t in tracked_rows}
+        run_packages = {
+            row
+            for row in session.exec(
+                select(PipelineRun.package).where(PipelineRun.package.is_not(None))  # type: ignore[attr-defined]
+                .group_by(PipelineRun.package)
+            ).all()
+            if row
+        } | {
+            row
+            for row in session.exec(
+                select(FetchRun.package).where(FetchRun.package.is_not(None))  # type: ignore[attr-defined]
+                .group_by(FetchRun.package)
+            ).all()
+            if row
+        }
+        # Last fetch per package (for staleness display) — pipeline_runs plus
+        # legacy fetch_runs so pre-migration history still shows.
+        last_fetch: dict[str, str] = {}
+        fetch_rows = session.exec(
+            select(PipelineRun.package, func.max(PipelineRun.started_at))  # type: ignore[arg-type]
+            .where(PipelineRun.stage == "fetch", PipelineRun.status == "completed")
+            .group_by(PipelineRun.package)
+        ).all()
+        legacy_rows = session.exec(
+            select(FetchRun.package, func.max(FetchRun.started_at))  # type: ignore[arg-type]
+            .where(FetchRun.status == "completed")
+            .group_by(FetchRun.package)
+        ).all()
+        for pkg_name, ts in list(fetch_rows) + list(legacy_rows):
+            if pkg_name and ts:
+                iso = ts.isoformat() if hasattr(ts, "isoformat") else str(ts)
+                if pkg_name not in last_fetch or iso > last_fetch[pkg_name]:
+                    last_fetch[pkg_name] = iso
 
     packages = sorted(
         {
             *(bug_counts.keys() if bug_counts else []),
             *(cluster_counts.keys() if cluster_counts else []),
+            *tracked.keys(),
+            *run_packages,
         }
     )
 
@@ -175,6 +233,9 @@ def index(request: Request) -> HTMLResponse:
                     "name": name,
                     "bug_count": bug_counts.get(name, 0),
                     "cluster_count": cluster_counts.get(name, 0),
+                    "tracked": tracked.get(name) is not None,
+                    "enabled": tracked[name].enabled if name in tracked else False,
+                    "last_fetched_at": last_fetch.get(name),
                 }
                 for name in packages
             ]
@@ -207,13 +268,25 @@ def dashboard(request: Request, package: str) -> HTMLResponse:
                 Bug.package == package, Bug.embedding_id.is_not(None)  # type: ignore[attr-defined]
             )
         ).one()
-        has_fetch_run = session.exec(
-            select(func.count(FetchRun.id)).where(  # type: ignore[arg-type]
-                FetchRun.package == package
-            )
-        ).one() if total_bugs == 0 and total_clusters == 0 else 1
+        has_history = (
+            session.exec(
+                select(func.count(FetchRun.id)).where(  # type: ignore[arg-type]
+                    FetchRun.package == package
+                )
+            ).one()
+            + session.exec(
+                select(func.count(PipelineRun.id)).where(  # type: ignore[arg-type]
+                    PipelineRun.package == package
+                )
+            ).one()
+            + session.exec(
+                select(func.count(TrackedPackage.id)).where(  # type: ignore[arg-type]
+                    TrackedPackage.name == package
+                )
+            ).one()
+        ) if total_bugs == 0 and total_clusters == 0 else 1
 
-    if total_bugs == 0 and total_clusters == 0 and not has_fetch_run:
+    if total_bugs == 0 and total_clusters == 0 and not has_history:
         raise HTTPException(status_code=404, detail=f"No data found for package '{package}'")
 
     return templates.TemplateResponse(
@@ -234,6 +307,29 @@ def dashboard(request: Request, package: str) -> HTMLResponse:
 
 # ---- HTMX partial endpoints (declared before {bug_id} routes to avoid conflicts) ----
 
+_BUG_SORT_COLUMNS = {"id", "updated_at", "created_at", "title", "source", "status", "severity"}
+_CLUSTER_SORT_COLUMNS = {"id", "member_count", "rank_score", "updated_at", "created_at", "category"}
+
+
+def _parse_enum(value: str | None, enum_cls: type, field: str):
+    """Parse a query param into an enum, raising 400 (not 500) on junk."""
+    if not value:
+        return None
+    try:
+        return enum_cls(value)
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail=f"invalid {field}: {value!r}",
+        ) from None
+
+
+def _sort_column(model: type, sort: str, allowed: set[str], default):
+    """Resolve a sort column against an allowlist (getattr on models is unsafe)."""
+    if sort not in allowed:
+        return default
+    return getattr(model, sort, default)
+
 
 @app.get("/packages/{package}/bugs/table", response_class=HTMLResponse)
 def bug_table_partial(
@@ -247,8 +343,8 @@ def bug_table_partial(
     sort: str = "updated_at",
     order: str = "desc",
 ) -> HTMLResponse:
-    source_enum = BugSource(source) if source else None
-    status_enum = BugStatus(status) if status else None
+    source_enum = _parse_enum(source, BugSource, "source")
+    status_enum = _parse_enum(status, BugStatus, "status")
     with session_scope() as session:
         stmt = select(Bug).where(Bug.package == package)
         if source_enum:
@@ -257,7 +353,7 @@ def bug_table_partial(
             stmt = stmt.where(Bug.status == status_enum)
         if search:
             stmt = stmt.where(Bug.title.contains(search))  # type: ignore[attr-defined]
-        sort_col = getattr(Bug, sort, Bug.updated_at)
+        sort_col = _sort_column(Bug, sort, _BUG_SORT_COLUMNS, Bug.updated_at)
         stmt = stmt.order_by(sort_col.desc() if order == "desc" else sort_col.asc())
         total = session.exec(
             select(func.count()).select_from(stmt.subquery())  # type: ignore[arg-type]
@@ -294,7 +390,7 @@ def actions_table_partial(
     package: str,
     status: str | None = None,
 ) -> HTMLResponse:
-    status_enum = ActionStatus(status) if status else ActionStatus.PENDING
+    status_enum = _parse_enum(status, ActionStatus, "status") or ActionStatus.PENDING
     with session_scope() as session:
         rows = list(
             session.exec(
@@ -310,7 +406,11 @@ def actions_table_partial(
     return templates.TemplateResponse(
         request=request,
         name="partials/actions_table.html",
-        context={"package": package, "actions": [action_to_dict(a) for a in rows]},
+        context={
+            "package": package,
+            "actions": [action_to_dict(a) for a in rows],
+            "status": status_enum.value,
+        },
     )
 
 
@@ -334,6 +434,11 @@ def stats_partial(request: Request, package: str) -> HTMLResponse:
                 Bug.package == package, Bug.status == BugStatus.OPEN
             )
         ).one()
+        embedded_bugs = session.exec(
+            select(func.count(Bug.id)).where(  # type: ignore[arg-type]
+                Bug.package == package, Bug.embedding_id.is_not(None)  # type: ignore[attr-defined]
+            )
+        ).one()
 
     return templates.TemplateResponse(
         request=request,
@@ -345,6 +450,7 @@ def stats_partial(request: Request, package: str) -> HTMLResponse:
                 "total_clusters": total_clusters,
                 "pending_actions": pending_actions,
                 "open_bugs": open_bugs,
+                "embedded_bugs": embedded_bugs,
             },
         },
     )
@@ -467,6 +573,47 @@ def view_actions(request: Request, package: str) -> HTMLResponse:
 # ---- Add package endpoint ---------------------------------------------------
 
 
+def _acquire_stage_lock(package: str, stage: str):
+    """Take the (package, stage) run lock or raise 409."""
+    from blinker.models.run_lock import acquire_lock
+
+    with session_scope() as session:
+        lock = acquire_lock(session, package, stage, owner=f"web:{os.getpid()}")
+        if lock is not None:
+            # Detach with attributes loaded so the lock survives session close
+            # (session.commit expires objects by default).
+            session.expunge(lock)
+    if lock is None:
+        raise HTTPException(
+            status_code=409,
+            detail=f"A {stage} run is already active for package '{package}'",
+        )
+    return lock
+
+
+def _release_stage_lock(lock) -> None:
+    from blinker.models.run_lock import release_lock
+
+    try:
+        with session_scope() as session:
+            release_lock(session, lock)
+    except Exception:  # noqa: BLE001 — releasing a lock must never crash a run
+        log.warning("failed to release run lock %s", lock, exc_info=True)
+
+
+def _run_started_headers(run_id: int, package: str, stage: str) -> dict[str, str]:
+    """HX-Trigger payload that connects the browser to the run's SSE stream."""
+    return {
+        "HX-Trigger": json.dumps({
+            "blinker:runStarted": {
+                "runId": run_id,
+                "stage": stage,
+                "streamUrl": f"/api/packages/{package}/runs/{run_id}/stream",
+            }
+        })
+    }
+
+
 @app.post("/packages/add", status_code=303)
 def add_package(
     package_name: str = Form(default=""),
@@ -474,50 +621,73 @@ def add_package(
     limit: int = Form(default=100),
 ) -> RedirectResponse:
     from blinker.api.runs import get_registry
-    from blinker.models.fetch_run import FetchRun
+    from blinker.runs import create_run
 
-    package = package_name.strip()
-    if not package:
-        raise HTTPException(status_code=400, detail="Package name is required")
+    try:
+        package = validate_package_name(package_name)
+        repo = validate_upstream_repo(upstream_repo)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    limit = max(1, min(limit, 10_000))
 
+    # Register as a tracked package (idempotent) so the daemon and the index
+    # page know about it even before the first bug lands.
     with session_scope() as session:
-        run = FetchRun(
-            source=BugSource.LAUNCHPAD,
-            package=package,
-            upstream_repo=upstream_repo,
-            status="running",
-        )
-        session.add(run)
-        session.flush()
-        run_id = run.id
+        tracked = session.exec(
+            select(TrackedPackage).where(TrackedPackage.name == package)
+        ).first()
+        if tracked is None:
+            session.add(TrackedPackage(name=package, upstream_repo=repo))
+        elif repo and not tracked.upstream_repo:
+            tracked.upstream_repo = repo
+            session.add(tracked)
 
-    registry = get_registry()
+    lock = _acquire_stage_lock(package, "fetch")
 
-    def _do_fetch() -> None:
-        from blinker.sources.launchpad import LaunchpadSource
-        from blinker.sources.github import GitHubSource
+    settings = get_settings()
+    from blinker.sources.github import GitHubSource
+    from blinker.sources.launchpad import LaunchpadSource
 
-        settings = get_settings()
-        sources: list = [LaunchpadSource(
+    sources: list = [
+        LaunchpadSource(
             consumer_key=settings.launchpad_consumer_key,
             access_token=settings.launchpad_access_token,
-        )]
-        if upstream_repo:
-            sources.append(GitHubSource(
-                token=settings.github_token,
-                fetch_workers=4,
-            ))
-        for src in sources:
-            for raw in src.fetch(package=package, upstream_repo=upstream_repo):
-                pass  # Fetching happens via the source adapter
-        with session_scope() as session:
-            db_run = session.get(FetchRun, run_id)
-            if db_run is not None:
-                db_run.status = "completed"
-                db_run.finished_at = datetime.now(timezone.utc)
-                session.add(db_run)
+        )
+    ]
+    if repo:
+        sources.append(GitHubSource(token=settings.github_token, fetch_workers=4))
 
-    registry.submit(run_id, "fetch", package, _do_fetch)
+    # Create one PipelineRun per source up front so the response can point at
+    # a real run id for progress streaming.
+    run_ids = [
+        create_run(
+            package, "fetch", source=src.source.value,
+            upstream_repo=repo, trigger="web",
+        )
+        for src in sources
+    ]
+
+    def _do_fetch() -> None:
+        from blinker.cli import _fetch_source
+
+        try:
+            for src, rid in zip(sources, run_ids, strict=True):
+                try:
+                    _fetch_source(
+                        src,
+                        package=package,
+                        upstream_repo=repo,
+                        limit=limit,
+                        trigger="web",
+                        run_id=rid,
+                    )
+                except Exception:
+                    log.exception("web fetch failed for %s via %s", package, src.source.value)
+        finally:
+            _release_stage_lock(lock)
+
+    registry = get_registry()
+    registry.submit(run_ids[0], "fetch", package, _do_fetch)
     return RedirectResponse(url=f"/packages/{package}", status_code=303)
 
 
@@ -670,12 +840,23 @@ def cluster_detail_page(request: Request, package: str, cluster_id: int) -> HTML
         if v.bug_a_id in bug_map and v.bug_b_id in bug_map
     ]
 
+    cluster_dict = cluster_to_dict(cluster, members, memberships)
+    # Sort members by membership confidence in Python — Jinja's sort filter
+    # cannot compare None with float (NULL confidences would 500 the page).
+    cluster_dict["members"] = sorted(
+        cluster_dict["members"],
+        key=lambda m: m.get("membership_confidence")  # type: ignore[arg-type]
+        if m.get("membership_confidence") is not None  # type: ignore[union-attr]
+        else -1.0,
+        reverse=True,
+    )
+
     return templates.TemplateResponse(
         request=request,
         name="package/cluster_detail.html",
         context={
             "package": package,
-            "cluster": cluster_to_dict(cluster, members, memberships),
+            "cluster": cluster_dict,
             "categorizations": [
                 {
                     "category": c.category,
@@ -696,40 +877,47 @@ def cluster_detail_page(request: Request, package: str, cluster_id: int) -> HTML
 
 @app.get("/packages/{package}/runs", response_class=HTMLResponse)
 def runs_page(request: Request, package: str) -> HTMLResponse:
-    with session_scope() as session:
-        fetch_runs = list(
-            session.exec(
-                select(FetchRun).where(  # type: ignore[arg-type]
-                    FetchRun.package == package
-                ).order_by(FetchRun.started_at.desc())
-            )
-        )
-        for r in fetch_runs:
-            session.refresh(r)
-            session.expunge(r)
-
-        dedup_runs = list(
-            session.exec(
-                select(DedupRun).where(  # type: ignore[arg-type]
-                    DedupRun.package == package
-                ).order_by(DedupRun.started_at.desc())
-            )
-        )
-        for r in dedup_runs:
-            session.refresh(r)
-            session.expunge(r)
-
-    all_runs = sorted(
-        [fetch_run_to_dict(r) for r in fetch_runs]
-        + [dedup_run_to_dict(r) for r in dedup_runs],
-        key=lambda r: r.get("started_at") or "",
-        reverse=True,
-    )
-
+    all_runs = _runs_for_package(package)
+    has_active = any(r.get("status") == "running" for r in all_runs)
     return templates.TemplateResponse(
         request=request,
         name="package/runs.html",
-        context={"package": package, "runs": all_runs, "active_tab": "runs"},
+        context={
+            "package": package,
+            "runs": all_runs[:200],
+            "has_active": has_active,
+            "active_tab": "runs",
+        },
+    )
+
+
+@app.get("/packages/{package}/runs/table", response_class=HTMLResponse)
+def runs_table_partial(request: Request, package: str) -> HTMLResponse:
+    all_runs = _runs_for_package(package)
+    has_active = any(r.get("status") == "running" for r in all_runs)
+    return templates.TemplateResponse(
+        request=request,
+        name="partials/runs_table.html",
+        context={"package": package, "runs": all_runs[:200], "has_active": has_active},
+    )
+
+
+@app.get("/packages/{package}/runs/{run_id}", response_class=HTMLResponse)
+def run_detail_page(request: Request, package: str, run_id: int) -> HTMLResponse:
+    with session_scope() as session:
+        run = session.get(PipelineRun, run_id)
+        if run is None or run.package != package:
+            raise HTTPException(status_code=404, detail="Run not found")
+        session.refresh(run)
+        session.expunge(run)
+    return templates.TemplateResponse(
+        request=request,
+        name="package/run_detail.html",
+        context={
+            "package": package,
+            "run": pipeline_run_to_dict(run),
+            "active_tab": "runs",
+        },
     )
 
 
@@ -743,11 +931,185 @@ def metrics_page(request: Request, package: str) -> HTMLResponse:
     )
 
 
+# ---- Schedule management -----------------------------------------------------
+
+
+def _last_success_by_stage(package: str) -> dict[str, str]:
+    """Map stage -> ISO timestamp of last successful run for a package."""
+    with session_scope() as session:
+        rows = session.exec(
+            select(PipelineRun.stage, func.max(PipelineRun.started_at))  # type: ignore[arg-type]
+            .where(
+                PipelineRun.package == package,
+                PipelineRun.status == "completed",
+            )
+            .group_by(PipelineRun.stage)
+        ).all()
+    return {
+        stage: (ts.isoformat() if hasattr(ts, "isoformat") else str(ts))
+        for stage, ts in rows
+        if stage and ts
+    }
+
+
+@app.get("/packages/{package}/schedule", response_class=HTMLResponse)
+def schedule_partial(request: Request, package: str) -> HTMLResponse:
+    with session_scope() as session:
+        tracked = session.exec(
+            select(TrackedPackage).where(TrackedPackage.name == package)
+        ).first()
+        if tracked is not None:
+            session.refresh(tracked)
+            session.expunge(tracked)
+    return templates.TemplateResponse(
+        request=request,
+        name="partials/schedule_panel.html",
+        context={
+            "package": package,
+            "tracked": tracked_package_to_dict(tracked) if tracked else None,
+            "last_success": _last_success_by_stage(package),
+        },
+    )
+
+
+@app.post("/packages/{package}/schedule", response_class=HTMLResponse)
+def schedule_update(
+    request: Request,
+    package: str,
+    enabled: str | None = Form(default=None),
+    fetch_interval_minutes: int = Form(default=60),
+    scan_interval_minutes: int = Form(default=360),
+    verify_enabled: str | None = Form(default=None),
+    classify_enabled: str | None = Form(default=None),
+    actions_enabled: str | None = Form(default=None),
+    upstream_repo: str | None = Form(default=None),
+) -> HTMLResponse:
+    """Update the tracked-package schedule (HTML form post from the panel)."""
+    try:
+        repo = validate_upstream_repo(upstream_repo)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    with session_scope() as session:
+        tracked = session.exec(
+            select(TrackedPackage).where(TrackedPackage.name == package)
+        ).first()
+        if tracked is None:
+            tracked = TrackedPackage(name=package, upstream_repo=repo)
+        # Unchecked checkboxes are omitted from form data → default False.
+        tracked.enabled = enabled == "on"
+        tracked.fetch_interval_minutes = max(5, fetch_interval_minutes)
+        tracked.scan_interval_minutes = max(15, scan_interval_minutes)
+        tracked.verify_enabled = verify_enabled == "on"
+        tracked.classify_enabled = classify_enabled == "on"
+        tracked.actions_enabled = actions_enabled == "on"
+        if repo:
+            tracked.upstream_repo = repo
+        tracked.updated_at = datetime.now(timezone.utc)
+        session.add(tracked)
+        session.flush()
+        session.refresh(tracked)
+        session.expunge(tracked)
+
+    return templates.TemplateResponse(
+        request=request,
+        name="partials/schedule_panel.html",
+        context={
+            "package": package,
+            "tracked": tracked_package_to_dict(tracked),
+            "last_success": _last_success_by_stage(package),
+            "saved": True,
+        },
+    )
+
+
+# ---- Status page -------------------------------------------------------------
+
+
+@app.get("/status", response_class=HTMLResponse)
+def status_page(request: Request) -> HTMLResponse:
+    return templates.TemplateResponse(
+        request=request,
+        name="status.html",
+        context={"status": _compute_status()},
+    )
+
+
+@app.get("/api/status")
+def status_json() -> dict[str, object]:
+    return _compute_status()
+
+
+def _compute_status() -> dict[str, object]:
+    """System status: DB, Qdrant, active runs, embedder identity."""
+    settings = get_settings()
+    status: dict[str, object] = {
+        "sqlite_path": str(settings.sqlite_path),
+        "log_level": settings.log_level,
+        "chat_model": settings.openrouter_chat_model,
+        "openrouter_configured": bool(settings.openrouter_api_key),
+        "github_configured": bool(settings.github_token),
+    }
+
+    # SQLite size.
+    try:
+        db_path = settings.sqlite_path
+        status["sqlite_size_mb"] = (
+            round(db_path.stat().st_size / 1024 / 1024, 2) if db_path.exists() else 0
+        )
+    except OSError:
+        status["sqlite_size_mb"] = None
+
+    with session_scope() as session:
+        status["total_bugs"] = session.exec(select(func.count(Bug.id))).one()  # type: ignore[arg-type]
+        status["total_clusters"] = session.exec(select(func.count(Cluster.id))).one()  # type: ignore[arg-type]
+        status["running_runs"] = session.exec(
+            select(func.count(PipelineRun.id)).where(PipelineRun.status == "running")  # type: ignore[arg-type]
+        ).one()
+        status["tracked_packages"] = session.exec(
+            select(func.count(TrackedPackage.id))  # type: ignore[arg-type]
+        ).one()
+        status["enabled_packages"] = session.exec(
+            select(func.count(TrackedPackage.id)).where(TrackedPackage.enabled == True)  # type: ignore[arg-type]  # noqa: E712
+        ).one()
+
+    # Qdrant reachability + point count.
+    try:
+        from blinker.embed.qdrant_client import QdrantStore
+
+        store = QdrantStore(url=settings.qdrant_url, api_key=settings.qdrant_api_key)
+        try:
+            status["qdrant_points"] = store.count()
+            status["qdrant_ok"] = True
+        finally:
+            store.close()
+    except Exception as exc:
+        status["qdrant_ok"] = False
+        status["qdrant_error"] = str(exc)[:200]
+
+    # Embedder identity (no network call — local model name or configured id).
+    try:
+        if settings.openrouter_embedding_model and settings.openrouter_api_key:
+            status["embedder"] = f"openrouter:{settings.openrouter_embedding_model}"
+        else:
+            status["embedder"] = "local:fastembed (bge-small-en-v1.5)"
+    except Exception:  # noqa: BLE001
+        status["embedder"] = "unknown"
+
+    return status
+
+
 # ---- JSON API: health -------------------------------------------------------
 
 
 @app.get("/health")
-def health() -> dict[str, str]:
+def health() -> dict[str, object]:
+    """Liveness probe: verifies SQLite is readable."""
+    try:
+        with session_scope() as session:
+            session.exec(select(func.count(Bug.id))).one()  # type: ignore[arg-type]
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"database unavailable: {exc}") from None
     return {"status": "ok"}
 
 
@@ -774,19 +1136,35 @@ def list_bugs(
         if search:
             stmt = stmt.where(Bug.title.contains(search))  # type: ignore[attr-defined]
 
-        sort_col = getattr(Bug, sort, Bug.updated_at)
+        sort_col = _sort_column(Bug, sort, _BUG_SORT_COLUMNS, Bug.updated_at)
         if order == "asc":
             stmt = stmt.order_by(sort_col.asc())
         else:
             stmt = stmt.order_by(sort_col.desc())
 
-        rows = list(session.exec(stmt))
+        if page is not None:
+            # Paginate in SQL — never materialize the whole table.
+            total = session.exec(
+                select(func.count()).select_from(stmt.subquery())  # type: ignore[arg-type]
+            ).one()
+            rows = list(session.exec(stmt.offset((page - 1) * per_page).limit(per_page)))
+        else:
+            rows = list(session.exec(stmt.limit(10_000)))
         for b in rows:
             session.refresh(b)
             session.expunge(b)
 
     data = [bug_to_dict(b) for b in rows]
-    return _paginate(data, page, per_page)  # type: ignore[return-value]
+    if page is not None:
+        total_pages = (total + per_page - 1) // per_page if per_page > 0 else 0
+        return {
+            "data": data,
+            "total": total,
+            "page": page,
+            "per_page": per_page,
+            "total_pages": total_pages,
+        }
+    return data
 
 
 @app.get("/api/packages/{package}/bugs/{bug_id}")
@@ -843,15 +1221,19 @@ def list_clusters(
         if category:
             stmt = stmt.where(Cluster.category == category)
         if search:
-            stmt = stmt.where(Cluster.canonical_bug_id.is_not(None))  # type: ignore[attr-defined]
+            # Cluster has no title column; search category/subcategory text.
+            stmt = stmt.where(
+                (Cluster.category.contains(search))  # type: ignore[attr-defined]
+                | (Cluster.subcategory.contains(search))  # type: ignore[attr-defined]
+            )
 
-        sort_col = getattr(Cluster, sort, Cluster.rank_score)
+        sort_col = _sort_column(Cluster, sort, _CLUSTER_SORT_COLUMNS, Cluster.rank_score)
         if order == "asc":
             stmt = stmt.order_by(sort_col.asc())
         else:
             stmt = stmt.order_by(sort_col.desc())
 
-        cluster_rows = list(session.exec(stmt))
+        cluster_rows = list(session.exec(stmt.limit(10_000)))
         cluster_ids = [c.id for c in cluster_rows if c.id is not None]
         members_map: dict[int, list[Bug]] = defaultdict(list)
         if cluster_ids:
@@ -969,7 +1351,7 @@ def get_action(package: str, action_id: int) -> dict[str, object]:
 
 @app.patch("/api/packages/{package}/actions/{action_id}")
 def update_action(
-    package: str, action_id: int, update: ActionStatusUpdate
+    package: str, action_id: int, update: ActionStatusUpdate, response: Response
 ) -> dict[str, object]:
     with session_scope() as session:
         action = session.exec(
@@ -985,6 +1367,10 @@ def update_action(
         session.flush()
         session.refresh(action)
         session.expunge(action)
+    # Tell the actions table (and any other listener) to reload.
+    response.headers["HX-Trigger"] = json.dumps({
+        "blinker:actionsChanged": {"actionId": action_id, "status": update.status.value}
+    })
     return action_to_dict(action)
 
 
@@ -1087,7 +1473,23 @@ def list_verdicts(
 
 @app.get("/api/packages/{package}/runs")
 def list_runs(package: str) -> list[dict[str, object]]:
+    return _runs_for_package(package)
+
+
+def _runs_for_package(package: str) -> list[dict[str, object]]:
+    """Unified run history: pipeline_runs (new) + legacy fetch/dedup runs."""
     with session_scope() as session:
+        pipeline_runs = list(
+            session.exec(
+                select(PipelineRun).where(  # type: ignore[arg-type]
+                    PipelineRun.package == package
+                ).order_by(PipelineRun.started_at.desc())
+            )
+        )
+        for r in pipeline_runs:
+            session.refresh(r)
+            session.expunge(r)
+
         fetch_runs = list(
             session.exec(
                 select(FetchRun).where(  # type: ignore[arg-type]
@@ -1110,9 +1512,11 @@ def list_runs(package: str) -> list[dict[str, object]]:
             session.refresh(r)
             session.expunge(r)
 
-    all_runs = [fetch_run_to_dict(r) for r in fetch_runs] + [
-        dedup_run_to_dict(r) for r in dedup_runs
-    ]
+    all_runs = (
+        [pipeline_run_to_dict(r) for r in pipeline_runs]
+        + [fetch_run_to_dict(r) for r in fetch_runs]
+        + [dedup_run_to_dict(r) for r in dedup_runs]
+    )
     all_runs.sort(key=lambda r: r.get("started_at") or "", reverse=True)
     return all_runs
 
@@ -1120,18 +1524,53 @@ def list_runs(package: str) -> list[dict[str, object]]:
 @app.get("/api/packages/{package}/runs/{run_id}")
 def get_run(package: str, run_id: int) -> dict[str, object]:
     with session_scope() as session:
-        # Try DedupRun first, then FetchRun.
-        r = session.get(DedupRun, run_id)
-        if r is not None:
+        run = session.get(PipelineRun, run_id)
+        if run is not None and run.package == package:
+            session.refresh(run)
+            session.expunge(run)
+            return pipeline_run_to_dict(run)
+    raise HTTPException(status_code=404, detail="Run not found")
+
+
+@app.get("/api/active-runs")
+def active_runs() -> dict[str, object]:
+    """Runs currently in flight (DB truth) + in-process registry depth."""
+    from blinker.api.runs import get_registry
+
+    with session_scope() as session:
+        rows = list(
+            session.exec(
+                select(PipelineRun).where(PipelineRun.status == "running")  # type: ignore[arg-type]
+            )
+        )
+        for r in rows:
             session.refresh(r)
             session.expunge(r)
-            return dedup_run_to_dict(r)
-        r2 = session.get(FetchRun, run_id)
-        if r2 is not None:
-            session.refresh(r2)
-            session.expunge(r2)
-            return fetch_run_to_dict(r2)
-    raise HTTPException(status_code=404, detail="Run not found")
+    active = get_registry().list_active()
+    return {
+        "running": [pipeline_run_to_dict(r) for r in rows],
+        "count": len(rows),
+        "executor_active": len(active),
+    }
+
+
+@app.get("/api/active-runs/badge", response_class=HTMLResponse)
+def active_runs_badge() -> HTMLResponse:
+    """Tiny nav pill showing the number of in-flight runs (empty when idle)."""
+    with session_scope() as session:
+        count = session.exec(
+            select(func.count(PipelineRun.id)).where(  # type: ignore[arg-type]
+                PipelineRun.status == "running"
+            )
+        ).one()
+    if not count:
+        return HTMLResponse("")
+    return HTMLResponse(
+        f'<span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full '
+        f'bg-blue-500/15 border border-blue-500/40 text-blue-300 text-[10px] font-medium">'
+        f'<span class="inline-block w-1.5 h-1.5 rounded-full bg-blue-400 animate-pulse"></span>'
+        f"{count} run{'s' if count != 1 else ''} active</span>"
+    )
 
 
 # ---- JSON API: metrics ------------------------------------------------------
@@ -1150,11 +1589,20 @@ def _compute_metrics(package: str) -> dict[str, object]:
         total_clusters = session.exec(
             select(func.count(Cluster.id)).where(Cluster.package == package)  # type: ignore[arg-type]
         ).one()
+        # Verdict stats scoped to this package's bugs (not global).
+        pkg_bug_ids = select(Bug.id).where(Bug.package == package)
         total_verdicts = session.exec(
-            select(func.count(PairVerdict.id))  # type: ignore[arg-type]
+            select(func.count(PairVerdict.id)).where(  # type: ignore[arg-type]
+                PairVerdict.bug_a_id.in_(pkg_bug_ids),  # type: ignore[attr-defined]
+                PairVerdict.bug_b_id.in_(pkg_bug_ids),  # type: ignore[attr-defined]
+            )
         ).one()
         dup_verdicts = session.exec(
-            select(func.count(PairVerdict.id)).where(PairVerdict.duplicate == True)  # noqa: E712  # type: ignore[arg-type]
+            select(func.count(PairVerdict.id)).where(  # type: ignore[arg-type]
+                PairVerdict.duplicate == True,  # noqa: E712
+                PairVerdict.bug_a_id.in_(pkg_bug_ids),  # type: ignore[attr-defined]
+                PairVerdict.bug_b_id.in_(pkg_bug_ids),  # type: ignore[attr-defined]
+            )
         ).one()
         total_actions = session.exec(
             select(func.count(SuggestedAction.id)).where(  # type: ignore[arg-type]
@@ -1291,87 +1739,142 @@ def get_charts(package: str) -> dict[str, object]:
 
 
 @app.post("/api/packages/{package}/fetch", status_code=202)
-def trigger_fetch(package: str, params: FetchParams) -> dict[str, object]:
+def trigger_fetch(package: str, params: FetchParams, response: Response) -> dict[str, object]:
     from blinker.api.runs import get_registry
-    from blinker.models.fetch_run import FetchRun
+    from blinker.runs import create_run
 
-    with session_scope() as session:
-        run = FetchRun(
-            source=BugSource.LAUNCHPAD,
-            package=package,
-            upstream_repo=params.upstream_repo,
-            status="running",
-        )
-        session.add(run)
-        session.flush()
-        run_id = run.id
+    try:
+        repo = validate_upstream_repo(params.upstream_repo)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    if repo is None:
+        # Fall back to the tracked package's configured upstream repo.
+        with session_scope() as session:
+            tracked = session.exec(
+                select(TrackedPackage).where(TrackedPackage.name == package)
+            ).first()
+            if tracked is not None:
+                repo = tracked.upstream_repo
 
-    registry = get_registry()
+    lock = _acquire_stage_lock(package, "fetch")
 
-    def _do_fetch() -> None:
-        from blinker.sources.launchpad import LaunchpadSource
-        from blinker.sources.github import GitHubSource
+    settings = get_settings()
+    from blinker.sources.github import GitHubSource
+    from blinker.sources.launchpad import LaunchpadSource
 
-        settings = get_settings()
-        sources: list = [LaunchpadSource(
+    sources: list = [
+        LaunchpadSource(
             consumer_key=settings.launchpad_consumer_key,
             access_token=settings.launchpad_access_token,
-        )]
-        if params.upstream_repo:
-            sources.append(GitHubSource(
-                token=settings.github_token,
-                fetch_workers=params.fetch_workers,
-            ))
-        for src in sources:
-            for raw in src.fetch(package=package, upstream_repo=params.upstream_repo):
-                pass
-        with session_scope() as session:
-            db_run = session.get(FetchRun, run_id)
-            if db_run is not None:
-                db_run.status = "completed"
-                db_run.finished_at = datetime.now(timezone.utc)
-                session.add(db_run)
+        )
+    ]
+    if repo:
+        sources.append(
+            GitHubSource(token=settings.github_token, fetch_workers=params.fetch_workers)
+        )
 
-    registry.submit(run_id, "fetch", package, _do_fetch)
-    return {"run_id": run_id, "status": "running", "type": "fetch"}
+    since_dt = None
+    if params.since:
+        try:
+            since_dt = datetime.fromisoformat(params.since)
+        except ValueError:
+            _release_stage_lock(lock)
+            raise HTTPException(
+                status_code=400, detail=f"invalid since datetime: {params.since!r}"
+            ) from None
+
+    run_ids = [
+        create_run(
+            package, "fetch", source=src.source.value,
+            upstream_repo=repo, trigger="web",
+        )
+        for src in sources
+    ]
+
+    def _do_fetch() -> None:
+        from blinker.cli import _fetch_source
+
+        try:
+            for src, rid in zip(sources, run_ids, strict=True):
+                try:
+                    _fetch_source(
+                        src,
+                        package=package,
+                        upstream_repo=repo,
+                        since=since_dt,
+                        full=params.full,
+                        limit=params.limit,
+                        trigger="web",
+                        run_id=rid,
+                    )
+                except Exception:
+                    log.exception("web fetch failed for %s via %s", package, src.source.value)
+        finally:
+            _release_stage_lock(lock)
+
+    registry = get_registry()
+    registry.submit(run_ids[0], "fetch", package, _do_fetch)
+    response.headers.update(_run_started_headers(run_ids[0], package, "fetch"))
+    return {"run_id": run_ids[0], "run_ids": run_ids, "status": "running", "type": "fetch"}
+
+
+def _make_stage_task(run_id: int, lock, fn) -> "callable":
+    """Wrap a stage callable: heartbeat + failure recording + lock release."""
+
+    def _run() -> None:
+        from blinker.runs import RunHeartbeat, complete_run
+
+        try:
+            with RunHeartbeat(run_id):
+                fn()
+        except Exception as exc:
+            # The pipeline helpers usually mark the run failed themselves;
+            # this is the backstop for ones that don't.
+            complete_run(run_id, "failed", error=str(exc))
+            log.exception("background stage run %d failed", run_id)
+        finally:
+            _release_stage_lock(lock)
+
+    return _run
 
 
 @app.post("/api/packages/{package}/embed", status_code=202)
-def trigger_embed(package: str, params: EmbedParams) -> dict[str, object]:
+def trigger_embed(package: str, params: EmbedParams, response: Response) -> dict[str, object]:
     from blinker.api.runs import get_registry
+    from blinker.runs import complete_run, create_run
 
-    registry = get_registry()
+    lock = _acquire_stage_lock(package, "embed")
+    run_id = create_run(package, "embed", trigger="web")
 
     def _do_embed() -> None:
         from blinker.cli import _embed_bugs
 
         settings = get_settings()
-        _embed_bugs(settings, package, params.batch, params.force)
+        embedded = _embed_bugs(settings, package, params.batch, params.force)
+        complete_run(run_id, "completed", counters={"bugs_embedded": embedded})
 
-    state = registry.submit(0, "embed", package, _do_embed)
-    return {"run_id": 0, "status": "running", "type": "embed"}
+    registry = get_registry()
+    registry.submit(run_id, "embed", package, _make_stage_task(run_id, lock, _do_embed))
+    response.headers.update(_run_started_headers(run_id, package, "embed"))
+    return {"run_id": run_id, "status": "running", "type": "embed"}
 
 
 @app.post("/api/packages/{package}/dedup", status_code=202)
-def trigger_dedup(package: str, params: DedupParams) -> dict[str, object]:
+def trigger_dedup(package: str, params: DedupParams, response: Response) -> dict[str, object]:
     from blinker.api.runs import get_registry
-    from blinker.models.dedup_run import DedupRun
+    from blinker.runs import create_run
 
     stage = params.stage if params.stage in ("scan", "verify", "full", "audit") else "full"
-
-    with session_scope() as session:
-        run = DedupRun(
-            package=package,
-            scope=params.scope,
-            source=params.source,
-            status="running",
-            stage=stage,
-        )
-        session.add(run)
-        session.flush()
-        run_id = run.id
-
-    registry = get_registry()
+    # All dedup substages share one lock per package — they must not interleave.
+    lock = _acquire_stage_lock(package, "dedup")
+    recorded_stage = "verify" if stage in ("verify", "full") else stage
+    run_id = create_run(
+        package,
+        recorded_stage,
+        source=params.source,
+        scope=params.scope,
+        trigger="web",
+    )
 
     def _do_dedup() -> None:
         settings = get_settings()
@@ -1401,38 +1904,67 @@ def trigger_dedup(package: str, params: DedupParams) -> dict[str, object]:
                 run_id,
             )
 
-    registry.submit(run_id, "dedup", package, _do_dedup)
+    registry = get_registry()
+    registry.submit(run_id, "dedup", package, _make_stage_task(run_id, lock, _do_dedup))
+    response.headers.update(_run_started_headers(run_id, package, recorded_stage))
     return {"run_id": run_id, "status": "running", "type": "dedup", "stage": stage}
 
 
 @app.post("/api/packages/{package}/classify", status_code=202)
-def trigger_classify(package: str, params: ClassifyParams) -> dict[str, object]:
+def trigger_classify(package: str, params: ClassifyParams, response: Response) -> dict[str, object]:
     from blinker.api.runs import get_registry
+    from blinker.runs import complete_run, create_run
 
     if params.dry_run:
-        from blinker.classify.pipeline import classify_and_rank
-        settings = get_settings()
-        categorized, skipped = classify_and_rank(settings, package=package)
-        return {"status": "completed", "categorized": categorized, "skipped": skipped}
+        # True dry-run: count clusters that would be (re)classified. No LLM.
+        response.status_code = 200
+        with session_scope() as session:
+            total = session.exec(
+                select(func.count(Cluster.id)).where(  # type: ignore[arg-type]
+                    Cluster.package == package
+                )
+            ).one()
+            stale = session.exec(
+                select(func.count(Cluster.id)).where(  # type: ignore[arg-type]
+                    Cluster.package == package,
+                    Cluster.classification_hash.is_(None),  # type: ignore[attr-defined]
+                )
+            ).one()
+        return {
+            "status": "completed",
+            "clusters": total,
+            "never_classified": stale,
+            "note": "dry-run: unchanged clusters are skipped without LLM calls",
+        }
 
-    registry = get_registry()
+    lock = _acquire_stage_lock(package, "classify")
+    run_id = create_run(package, "classify", trigger="web")
 
     def _do_classify() -> None:
         from blinker.classify.pipeline import classify_and_rank
 
         settings = get_settings()
-        classify_and_rank(settings, package=package)
+        categorized, skipped = classify_and_rank(settings, package=package)
+        complete_run(
+            run_id, "completed",
+            counters={"categorized": categorized, "skipped": skipped},
+        )
 
-    state = registry.submit(0, "classify", package, _do_classify)
-    return {"run_id": 0, "status": "running", "type": "classify"}
+    registry = get_registry()
+    registry.submit(run_id, "classify", package, _make_stage_task(run_id, lock, _do_classify))
+    response.headers.update(_run_started_headers(run_id, package, "classify"))
+    return {"run_id": run_id, "status": "running", "type": "classify"}
 
 
 @app.post("/api/packages/{package}/actions", status_code=202)
-def trigger_actions(package: str, params: ActionsParams) -> dict[str, object]:
+def trigger_actions(package: str, params: ActionsParams, response: Response) -> dict[str, object]:
     from blinker.api.runs import get_registry
+    from blinker.runs import complete_run, create_run
 
     if params.dry_run:
         from blinker.actions.pipeline import generate_actions
+
+        response.status_code = 200
         settings = get_settings()
         result = generate_actions(settings, package=package, dry_run=True)
         return {
@@ -1441,58 +1973,119 @@ def trigger_actions(package: str, params: ActionsParams) -> dict[str, object]:
             "candidates": [c.__dict__ for c in result.candidates],
         }
 
-    registry = get_registry()
+    lock = _acquire_stage_lock(package, "actions")
+    run_id = create_run(package, "actions", trigger="web")
 
     def _do_actions() -> None:
         from blinker.actions.pipeline import generate_actions
 
         settings = get_settings()
-        generate_actions(settings, package=package, dry_run=False, force=params.force)
+        qdrant_store = None
+        if not params.no_qdrant:
+            try:
+                from blinker.embed.qdrant_client import QdrantStore
 
-    state = registry.submit(0, "actions", package, _do_actions)
-    return {"run_id": 0, "status": "running", "type": "actions"}
+                qdrant_store = QdrantStore(
+                    url=settings.qdrant_url, api_key=settings.qdrant_api_key
+                )
+            except Exception:
+                log.debug("qdrant unavailable for merge detection", exc_info=True)
+        try:
+            result = generate_actions(
+                settings, package=package, dry_run=False,
+                force=params.force, qdrant_store=qdrant_store,
+            )
+        finally:
+            if qdrant_store is not None:
+                qdrant_store.close()
+        complete_run(
+            run_id, "completed",
+            counters={
+                "generated": result.generated,
+                "reused": result.reused,
+                "superseded": result.superseded,
+                "errors": result.errors,
+            },
+        )
+
+    registry = get_registry()
+    registry.submit(run_id, "actions", package, _make_stage_task(run_id, lock, _do_actions))
+    response.headers.update(_run_started_headers(run_id, package, "actions"))
+    return {"run_id": run_id, "status": "running", "type": "actions"}
 
 
 # ---- SSE progress streaming -------------------------------------------------
 
 
+def _render_run_status_html(package: str, data: dict[str, object]) -> str:
+    """Render a run-status box as an HTML fragment for SSE swaps."""
+    status = str(data.get("status") or "running")
+    stage = str(data.get("stage") or data.get("type") or "run")
+    counters = data.get("counters") if isinstance(data.get("counters"), dict) else {}
+    counter_text = " · ".join(f"{k.replace('_', ' ')}: {v}" for k, v in counters.items())
+    error = data.get("error")
+
+    dot = {
+        "running": "bg-blue-500 animate-pulse",
+        "completed": "bg-green-500",
+        "failed": "bg-red-500",
+        "interrupted": "bg-yellow-500",
+    }.get(status, "bg-gray-500")
+
+    parts = [
+        '<div class="flex items-center gap-2 text-xs bg-[#0b0b0d] border border-edge-dark rounded px-3 py-2">',
+        f'<span class="inline-block w-2 h-2 rounded-full {dot}"></span>',
+        f'<span class="font-medium text-gray-300">{stage}</span>',
+        f'<span class="text-gray-500">{status}</span>',
+    ]
+    if counter_text:
+        parts.append(f'<span class="text-gray-600 ml-auto">{counter_text}</span>')
+    if error:
+        parts.append(f'<span class="text-red-400 truncate ml-auto">{error}</span>')
+    parts.append("</div>")
+    return "".join(parts)
+
+
+def _sse_html(event: str, html: str) -> str:
+    """Build an SSE frame; every HTML line needs its own ``data:`` prefix."""
+    lines = "\n".join(f"data: {line}" for line in html.splitlines())
+    return f"event: {event}\n{lines}\n\n"
+
+
 @app.get("/api/packages/{package}/runs/{run_id}/stream")
 async def stream_run(package: str, run_id: int) -> StreamingResponse:
-    async def _event_stream():
-        from blinker.api.runs import get_registry
+    """Stream run progress as HTML fragments (htmx-ext-sse).
 
-        registry = get_registry()
+    Emits ``progress`` events until the run reaches a terminal state, then a
+    final ``complete`` event (clients use ``sse-close="complete"``).
+    """
+
+    async def _event_stream():
         max_iterations = 3600  # 1 hour at 1s polling
         for _ in range(max_iterations):
-            state = registry.get(run_id)
-            if run_id == 0 and state is None:
-                # embed/classify/actions runs use run_id 0 — check if done.
-                yield _sse_event("complete", {"status": "completed"})
+            with session_scope() as session:
+                run = session.get(PipelineRun, run_id)
+                if run is not None and run.package != package:
+                    run = None
+                if run is not None:
+                    session.refresh(run)
+                    session.expunge(run)
+
+            if run is None:
+                yield _sse_html(
+                    "complete",
+                    _render_run_status_html(
+                        package, {"status": "failed", "stage": "run", "error": "run not found"}
+                    ),
+                )
                 return
 
-            with session_scope() as session:
-                r = session.get(DedupRun, run_id) or session.get(FetchRun, run_id)
-                if r is not None:
-                    session.refresh(r)
-                    data = (
-                        dedup_run_to_dict(r) if isinstance(r, DedupRun) else fetch_run_to_dict(r)
-                    )
-                elif state is not None:
-                    data = {"status": "running", "type": state.run_type}
-                else:
-                    yield _sse_event("complete", {"status": "not_found"})
-                    return
-
-            status = data.get("status", "running")
-            yield _sse_event("progress", data)
+            data = pipeline_run_to_dict(run)
+            status = str(data.get("status") or "running")
+            yield _sse_html("progress", _render_run_status_html(package, data))
 
             if status in ("completed", "failed", "interrupted"):
-                yield _sse_event("complete", data)
-                return
-
-            # Also check if the thread is done.
-            if state and state.future is not None and state.future.done():
-                yield _sse_event("complete", data)
+                yield _sse_html("complete", _render_run_status_html(package, data))
                 return
 
             await asyncio.sleep(1)
@@ -1506,10 +2099,6 @@ async def stream_run(package: str, run_id: int) -> StreamingResponse:
             "X-Accel-Buffering": "no",
         },
     )
-
-
-def _sse_event(event: str, data: dict) -> str:
-    return f"event: {event}\ndata: {json.dumps(data)}\n\n"
 
 
 # ---- Entry point ------------------------------------------------------------

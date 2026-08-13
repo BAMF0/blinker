@@ -19,8 +19,8 @@
   <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3"
        x-data="{ search: '' }">
     {% for pkg in packages %}
-    <div x-show="!search || '{{ pkg.name }}'.toLowerCase().includes(search.toLowerCase())">
-      <a href="/packages/{{ pkg.name }}"
+    <div x-show="!search || {{ pkg.name | tojson }}.toLowerCase().includes(search.toLowerCase())">
+      <a href="/packages/{{ pkg.name | urlencode }}"
          class="block bg-panel-dark dark:bg-panel-dark bg-panel-light border border-edge-dark dark:border-edge-dark border-edge-light rounded p-4 hover:border-accent transition-colors">
         <div class="flex items-start justify-between">
           <div>
@@ -28,6 +28,22 @@
             <div class="mt-2 flex gap-4 text-xs text-gray-500">
               <span><strong class="text-gray-300">{{ pkg.bug_count }}</strong> bugs</span>
               <span><strong class="text-gray-300">{{ pkg.cluster_count }}</strong> clusters</span>
+            </div>
+            <div class="mt-1.5 flex gap-2 text-[10px]">
+              {% if pkg.enabled %}
+              <span class="inline-flex items-center gap-1 text-green-400">
+                <span class="inline-block w-1.5 h-1.5 rounded-full bg-green-500"></span>scheduled
+              </span>
+              {% elif pkg.tracked %}
+              <span class="inline-flex items-center gap-1 text-gray-500">
+                <span class="inline-block w-1.5 h-1.5 rounded-full bg-gray-600"></span>paused
+              </span>
+              {% endif %}
+              {% if pkg.last_fetched_at %}
+              <span class="text-gray-600">fetched {{ pkg.last_fetched_at[:10] }}</span>
+              {% else %}
+              <span class="text-gray-600">never fetched</span>
+              {% endif %}
             </div>
           </div>
           <svg class="w-4 h-4 text-gray-600" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"/></svg>

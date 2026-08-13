@@ -7,6 +7,9 @@ from blinker.models.categorization import Categorization
 from blinker.models.dedup_run import DedupRun
 from blinker.models.pair_verdict import PairVerdict
 from blinker.models.package_thresholds import PackageThresholds
+from blinker.models.pipeline_run import PipelineRun
+from blinker.models.run_lock import RunLock
+from blinker.models.tracked_package import TrackedPackage
 
 __all__ = [
     "SuggestedAction",
@@ -18,4 +21,7 @@ __all__ = [
     "DedupRun",
     "PairVerdict",
     "PackageThresholds",
+    "PipelineRun",
+    "RunLock",
+    "TrackedPackage",
 ]

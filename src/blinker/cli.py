@@ -23,11 +23,9 @@ log = logging.getLogger("blinker")
 
 
 def _configure_logging(level: str) -> None:
-    logging.basicConfig(
-        level=level,
-        format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
-        datefmt="%H:%M:%S",
-    )
+    from blinker.logs import configure_logging
+
+    configure_logging(level, get_settings().log_format)
 
 
 @app.callback()
@@ -81,9 +79,16 @@ def _last_successful_fetch(
     package: str | None,
     upstream_repo: str | None,
 ) -> datetime | None:
-    """Return the started_at of the most recent completed fetch for this scope."""
+    """Return the started_at of the most recent completed fetch for this scope.
+
+    Considers both the legacy ``fetch_runs`` table and the unified
+    ``pipeline_runs`` table so the incremental cursor survives the migration.
+    """
     from blinker.models.fetch_run import FetchRun
+    from blinker.models.pipeline_run import PipelineRun
     from sqlmodel import select
+
+    started: list[datetime] = []
 
     stmt = (
         select(FetchRun)
@@ -96,7 +101,28 @@ def _last_successful_fetch(
     if upstream_repo:
         stmt = stmt.where(FetchRun.upstream_repo == upstream_repo)
     run = session.exec(stmt).first()
-    return run.started_at if run else None
+    if run and run.started_at:
+        started.append(run.started_at)
+
+    p_stmt = (
+        select(PipelineRun)
+        .where(
+            PipelineRun.stage == "fetch",
+            PipelineRun.source == source.source.value,
+            PipelineRun.status == "completed",
+        )
+        .order_by(PipelineRun.started_at.desc())
+        .limit(1)
+    )
+    if package:
+        p_stmt = p_stmt.where(PipelineRun.package == package)
+    if upstream_repo:
+        p_stmt = p_stmt.where(PipelineRun.upstream_repo == upstream_repo)
+    p_run = session.exec(p_stmt).first()
+    if p_run and p_run.started_at:
+        started.append(p_run.started_at)
+
+    return max(started) if started else None
 
 
 def _dt_aware(value: datetime) -> datetime:
@@ -162,58 +188,78 @@ def fetch(
         console.print("[yellow]No sources configured for the given scope.[/yellow]")
         raise typer.Exit(code=2)
 
+    # Auto-register the package for daemon scheduling (if it isn't already),
+    # so `blinker fetch -p foo` followed by `blinker daemon` does the obvious
+    # thing. Existing schedule config is preserved.
+    if package:
+        from blinker.models.tracked_package import TrackedPackage
+        from sqlmodel import select
+
+        with session_scope() as session:
+            tracked = session.exec(
+                select(TrackedPackage).where(TrackedPackage.name == package)
+            ).first()
+            if tracked is None:
+                session.add(TrackedPackage(name=package, upstream_repo=upstream_repo))
+            elif upstream_repo and not tracked.upstream_repo:
+                tracked.upstream_repo = upstream_repo
+                session.add(tracked)
+
+    failures = 0
     for source in sources:
-        _run_source(
-            source,
-            package=package,
-            upstream_repo=upstream_repo,
-            since=since_dt,
-            full=full,
-            limit=limit,
-            upsert_batch_size=upsert_batch_size,
-        )
+        try:
+            _fetch_source(
+                source,
+                package=package,
+                upstream_repo=upstream_repo,
+                since=since_dt,
+                full=full,
+                limit=limit,
+                upsert_batch_size=upsert_batch_size,
+                trigger="cli",
+            )
+        except Exception:
+            # One flaky source must not starve the other.
+            failures += 1
+    if failures:
+        raise typer.Exit(code=1)
 
 
-def _run_source(
+def _fetch_source(
     source: "BugSource",
     package: str | None,
     upstream_repo: str | None,
-    since: datetime | None,
+    since: datetime | None = None,
     full: bool = False,
     limit: int | None = None,
     upsert_batch_size: int = 100,
-) -> None:
+    trigger: str = "cli",
+    run_id: int | None = None,
+) -> dict[str, int]:
+    """Fetch bugs from one source and persist them. Reusable by CLI/web/daemon.
+
+    Creates a ``pipeline_runs`` row (stage=fetch) unless ``run_id`` is given,
+    commits per batch, and marks the run failed on error. Raises on failure —
+    callers decide how to surface it (typer.Exit for CLI, error state for
+    web/daemon).
+
+    Returns a counters dict: fetched/created/updated/changed/skipped_unchanged.
+    """
     session_scope = _import_session_scope()
     from blinker.models.bug import Bug
-    from blinker.models.fetch_run import FetchRun
+    from blinker.runs import RunHeartbeat, complete_run, create_run
     from blinker.sources.normalize import upsert_bug
     from sqlmodel import select
 
     source_name = source.source.value
-    run = FetchRun(
-        source=source.source,
-        package=package,
-        upstream_repo=upstream_repo,
-        status="running",
-    )
-    with session_scope() as session:
-        session.add(run)
-        session.flush()
-        run_id = run.id
-
-    # For GitHub, default `since` to last successful fetch unless overridden.
-    # For Launchpad this value is passed through but currently ignored by the
-    # adapter (it re-fetches everything and lets content_hash dedup).
-    effective_since = since
-    if not full and effective_since is None:
-        with session_scope() as session:
-            effective_since = _last_successful_fetch(
-                session, source, package, upstream_repo
-            )
-        if effective_since and source_name == "github":
-            console.print(
-                f"  [{source_name}] incremental since {effective_since.isoformat()}"
-            )
+    if run_id is None:
+        run_id = create_run(
+            package,
+            "fetch",
+            source=source_name,
+            upstream_repo=upstream_repo,
+            trigger=trigger,
+        )
 
     fetched = created = updated = changed = skipped_unchanged = 0
     try:
@@ -221,6 +267,20 @@ def _run_source(
 
         from blinker.ui import make_progress
         from rich.progress import SpinnerColumn, TextColumn
+
+        # For GitHub, default `since` to last successful fetch unless overridden.
+        # For Launchpad this value is passed through but currently ignored by the
+        # adapter (it re-fetches everything and lets content_hash dedup).
+        effective_since = since
+        if not full and effective_since is None:
+            with session_scope() as session:
+                effective_since = _last_successful_fetch(
+                    session, source, package, upstream_repo
+                )
+            if effective_since and source_name == "github":
+                console.print(
+                    f"  [{source_name}] incremental since {effective_since.isoformat()}"
+                )
 
         # Pre-load existing GitHub bugs so we can skip unchanged ones quickly.
         known_bugs: dict[str, Bug] = {}
@@ -268,7 +328,7 @@ def _run_source(
                 _process_batch(batch)
                 batch.clear()
 
-        with make_progress(
+        with RunHeartbeat(run_id), make_progress(
             SpinnerColumn(),
             TextColumn("[progress.description]{task.description}"),
             transient=True,
@@ -347,28 +407,48 @@ def _run_source(
                     _drain_batch(closed_batch)
     except Exception as exc:
         log.exception("%s fetch failed", source_name)
-        with session_scope() as session:
-            db_run = session.get(FetchRun, run_id)
-            if db_run is not None:
-                db_run.status = "failed"
-                db_run.error = str(exc)
-                db_run.finished_at = datetime.now(timezone.utc)
-        raise typer.Exit(code=1)
+        complete_run(run_id, "failed", error=str(exc))
+        raise
 
-    with session_scope() as session:
-        db_run = session.get(FetchRun, run_id)
-        if db_run is not None:
-            db_run.status = "completed"
-            db_run.finished_at = datetime.now(timezone.utc)
-            db_run.bugs_fetched = fetched
-            db_run.bugs_created = created
-            db_run.bugs_updated = updated
-            db_run.bugs_changed = changed
+    counters = {
+        "bugs_fetched": fetched,
+        "bugs_created": created,
+        "bugs_updated": updated,
+        "bugs_changed": changed,
+        "bugs_skipped_unchanged": skipped_unchanged,
+    }
+    complete_run(run_id, "completed", counters=counters)
 
     console.print(
         f"[green]{source_name}[/green]: fetched={fetched} new={created} "
         f"updated={updated} changed={changed} unchanged_skipped={skipped_unchanged}"
     )
+    return counters
+
+
+def _run_source(
+    source: "BugSource",
+    package: str | None,
+    upstream_repo: str | None,
+    since: datetime | None,
+    full: bool = False,
+    limit: int | None = None,
+    upsert_batch_size: int = 100,
+) -> None:
+    """CLI wrapper around _fetch_source: translate failures to typer.Exit."""
+    try:
+        _fetch_source(
+            source,
+            package=package,
+            upstream_repo=upstream_repo,
+            since=since,
+            full=full,
+            limit=limit,
+            upsert_batch_size=upsert_batch_size,
+            trigger="cli",
+        )
+    except Exception:
+        raise typer.Exit(code=1)
 
 
 def _import_session_scope():
@@ -657,7 +737,7 @@ def _run_llm_verify(
     llm_workers: int,
     force: bool,
     run_id: int | None,
-) -> list:
+) -> tuple[list, bool]:
     """Run auto-accept/reject + cache lookup + LLM batch verification."""
     from blinker.db import session_scope
     from blinker.dedup.clusterer import VerifiedPair
@@ -668,7 +748,7 @@ def _run_llm_verify(
         verdict_to_verified_pair,
     )
     from blinker.dedup.verify_agent import Verdict, build_batch_agent, verify_batch
-    from blinker.models.dedup_run import DedupRun
+    from blinker.runs import update_run_counters
     from blinker.ui import is_quiet, make_progress
     from concurrent.futures import ThreadPoolExecutor, wait
     from rich.progress import BarColumn, SpinnerColumn, TaskProgressColumn, TextColumn
@@ -831,12 +911,12 @@ def _run_llm_verify(
                         )
                         new_verified_count += len(batch)
                         if run_id is not None:
-                            db_run = session.get(DedupRun, run_id)
-                            if db_run is not None:
-                                db_run.candidates_total = len(candidates)
-                                db_run.verified_count = new_verified_count
-                                db_run.reused_count = reused
-                                session.add(db_run)
+                            update_run_counters(
+                                run_id,
+                                candidates_total=len(candidates),
+                                verified_count=new_verified_count,
+                                reused_count=reused,
+                            )
 
                     progress.update(task, advance=len(batch))
 
@@ -936,23 +1016,14 @@ def _run_dedup_pipeline(
     run_id,
 ):
     """Run the full dedup pipeline. Reusable by the web API."""
-    from blinker.db import session_scope
     from blinker.embed.qdrant_client import QdrantStore
-    from blinker.models.dedup_run import DedupRun
+    from blinker.runs import complete_run
 
     effective_scope, scope_source = _validate_scope_source(scope, source)
     store = QdrantStore(url=settings.qdrant_url, api_key=settings.qdrant_api_key)
 
     def _complete_run(status: str, error: str | None = None) -> None:
-        if run_id is None or run_id == 0:
-            return
-        with session_scope() as session:
-            db_run = session.get(DedupRun, run_id)
-            if db_run is not None:
-                db_run.status = status
-                db_run.finished_at = datetime.now(timezone.utc)
-                db_run.error = error
-                session.add(db_run)
+        complete_run(run_id, status, error=error)
 
     try:
         candidates, bug_by_id = _run_candidate_gen(
@@ -995,23 +1066,14 @@ def _run_dedup_scan_only(
     run_id,
 ):
     """Run scan-only (CPU candidate generation + prefilter). No LLM, no clustering."""
-    from blinker.db import session_scope
     from blinker.embed.qdrant_client import QdrantStore
-    from blinker.models.dedup_run import DedupRun
+    from blinker.runs import complete_run
 
     effective_scope, scope_source = _validate_scope_source(scope, source)
     store = QdrantStore(url=settings.qdrant_url, api_key=settings.qdrant_api_key)
 
     def _complete_run(status: str, error: str | None = None) -> None:
-        if run_id is None or run_id == 0:
-            return
-        with session_scope() as session:
-            db_run = session.get(DedupRun, run_id)
-            if db_run is not None:
-                db_run.status = status
-                db_run.finished_at = datetime.now(timezone.utc)
-                db_run.error = error
-                session.add(db_run)
+        complete_run(run_id, status, error=error)
 
     try:
         candidates, bug_by_id = _run_candidate_gen(
@@ -1044,23 +1106,15 @@ def _run_dedup_audit(
     from blinker.dedup.verify_agent import Verdict
     from blinker.models.bug import Bug
     from blinker.models.cluster import Cluster, ClusterMembership
-    from blinker.models.dedup_run import DedupRun
     from blinker.models.pair_verdict import PairVerdict
     from blinker.models.package_thresholds import PackageThresholds
+    from blinker.runs import complete_run
     from concurrent.futures import ThreadPoolExecutor, wait as futures_wait
     from sqlmodel import select
     import random
 
     def _complete_run(status: str, error: str | None = None) -> None:
-        if run_id is None or run_id == 0:
-            return
-        with session_scope() as session:
-            db_run = session.get(DedupRun, run_id)
-            if db_run is not None:
-                db_run.status = status
-                db_run.finished_at = datetime.now(timezone.utc)
-                db_run.error = error
-                session.add(db_run)
+        complete_run(run_id, status, error=error)
 
     try:
         agent = build_audit_agent(settings)
@@ -1150,10 +1204,15 @@ def _run_dedup_audit(
                             save_verdicts(session, id_batch, v_list,
                                           {b.id: b for pair in bug_batch for b in pair})
 
-        # 2. Audit rejected pairs (find false negatives)
+        # 2. Audit rejected pairs (find false negatives) — scoped to this package.
         with session_scope() as session:
+            pkg_bug_ids = select(Bug.id).where(Bug.package == package)
             rejected = session.exec(
-                select(PairVerdict).where(PairVerdict.duplicate == False)  # noqa: E712
+                select(PairVerdict).where(
+                    PairVerdict.duplicate == False,  # noqa: E712
+                    PairVerdict.bug_a_id.in_(pkg_bug_ids),  # type: ignore[attr-defined]
+                    PairVerdict.bug_b_id.in_(pkg_bug_ids),  # type: ignore[attr-defined]
+                )
             ).all()
             rejected_ids = [(v.bug_a_id, v.bug_b_id) for v in rejected]
 
@@ -1327,9 +1386,9 @@ def dedup_callback(
     if ctx.invoked_subcommand is not None:
         return
 
-    from blinker.db import init_db, session_scope
+    from blinker.db import init_db
     from blinker.embed.qdrant_client import QdrantStore
-    from blinker.models.dedup_run import DedupRun
+    from blinker.runs import complete_run, create_run
 
     init_db()
     settings = get_settings()
@@ -1339,28 +1398,12 @@ def dedup_callback(
     run_id: int | None = None
 
     def _complete_run(status: str, error: str | None = None) -> None:
-        if run_id is None:
-            return
-        with session_scope() as session:
-            db_run = session.get(DedupRun, run_id)
-            if db_run is not None:
-                db_run.status = status
-                db_run.finished_at = datetime.now(timezone.utc)
-                db_run.error = error
-                session.add(db_run)
+        complete_run(run_id, status, error=error)
 
     try:
-        with session_scope() as session:
-            run = DedupRun(
-                package=package,
-                scope=effective_scope,
-                source=scope_source,
-                status="running",
-                stage="full",
-            )
-            session.add(run)
-            session.flush()
-            run_id = run.id
+        run_id = create_run(
+            package, "verify", source=scope_source, scope=effective_scope, trigger="cli"
+        )
 
         candidates, bug_by_id = _run_candidate_gen(
             settings, store, package, top_k, knn_min_score,
@@ -1443,9 +1486,9 @@ def dedup_scan(
     optional ML classifier, and prints the summary. Does not require
     OPENROUTER_API_KEY.
     """
-    from blinker.db import init_db, session_scope
+    from blinker.db import init_db
     from blinker.embed.qdrant_client import QdrantStore
-    from blinker.models.dedup_run import DedupRun
+    from blinker.runs import complete_run, create_run
 
     init_db()
     settings = get_settings()
@@ -1453,14 +1496,9 @@ def dedup_scan(
 
     store = QdrantStore(url=settings.qdrant_url, api_key=settings.qdrant_api_key)
     try:
-        with session_scope() as session:
-            run = DedupRun(
-                package=package, scope=effective_scope, source=scope_source,
-                status="running", stage="scan",
-            )
-            session.add(run)
-            session.flush()
-            run_id = run.id
+        run_id = create_run(
+            package, "scan", source=scope_source, scope=effective_scope, trigger="cli"
+        )
 
         candidates, bug_by_id = _run_candidate_gen(
             settings, store, package, top_k, knn_min_score,
@@ -1469,11 +1507,7 @@ def dedup_scan(
 
         if not candidates:
             console.print("[yellow]No candidate pairs found.[/yellow]")
-            with session_scope() as session:
-                db_run = session.get(DedupRun, run_id)
-                if db_run:
-                    db_run.status = "completed"
-                    db_run.finished_at = datetime.now(timezone.utc)
+            complete_run(run_id, "completed")
             return
 
         _print_candidate_table(candidates, bug_by_id)
@@ -1493,12 +1527,7 @@ def dedup_scan(
         else:
             console.print(f"\n[bold]Scan complete:[/bold] {len(candidates)} candidate pairs.")
 
-        with session_scope() as session:
-            db_run = session.get(DedupRun, run_id)
-            if db_run:
-                db_run.status = "completed"
-                db_run.finished_at = datetime.now(timezone.utc)
-                db_run.candidates_total = len(candidates)
+        complete_run(run_id, "completed", counters={"candidates_total": len(candidates)})
     finally:
         store.close()
 
@@ -1544,9 +1573,9 @@ def dedup_verify(
     pre-filter (fast), then verifies surviving pairs via the LLM and clusters
     verified duplicates.
     """
-    from blinker.db import init_db, session_scope
+    from blinker.db import init_db
     from blinker.embed.qdrant_client import QdrantStore
-    from blinker.models.dedup_run import DedupRun
+    from blinker.runs import complete_run, create_run
 
     init_db()
     settings = get_settings()
@@ -1562,25 +1591,12 @@ def dedup_verify(
     run_id: int | None = None
 
     def _complete_run(status: str, error: str | None = None) -> None:
-        if run_id is None:
-            return
-        with session_scope() as session:
-            db_run = session.get(DedupRun, run_id)
-            if db_run is not None:
-                db_run.status = status
-                db_run.finished_at = datetime.now(timezone.utc)
-                db_run.error = error
-                session.add(db_run)
+        complete_run(run_id, status, error=error)
 
     try:
-        with session_scope() as session:
-            run = DedupRun(
-                package=package, scope=effective_scope, source=scope_source,
-                status="running", stage="verify",
-            )
-            session.add(run)
-            session.flush()
-            run_id = run.id
+        run_id = create_run(
+            package, "verify", source=scope_source, scope=effective_scope, trigger="cli"
+        )
 
         candidates, bug_by_id = _run_candidate_gen(
             settings, store, package, top_k, knn_min_score,
@@ -1651,9 +1667,9 @@ def dedup_audit(
     from blinker.dedup.verify_agent import Verdict
     from blinker.models.bug import Bug
     from blinker.models.cluster import Cluster, ClusterMembership
-    from blinker.models.dedup_run import DedupRun
     from blinker.models.pair_verdict import PairVerdict
     from blinker.models.package_thresholds import PackageThresholds
+    from blinker.runs import complete_run, create_run
     from blinker.ui import make_progress
     from concurrent.futures import ThreadPoolExecutor, wait as futures_wait
     from rich.progress import BarColumn, SpinnerColumn, TaskProgressColumn, TextColumn
@@ -1674,24 +1690,10 @@ def dedup_audit(
     run_id: int | None = None
 
     def _complete_run(status: str, error: str | None = None) -> None:
-        if run_id is None:
-            return
-        with session_scope() as session:
-            db_run = session.get(DedupRun, run_id)
-            if db_run is not None:
-                db_run.status = status
-                db_run.finished_at = datetime.now(timezone.utc)
-                db_run.error = error
-                session.add(db_run)
+        complete_run(run_id, status, error=error)
 
     try:
-        with session_scope() as session:
-            run = DedupRun(
-                package=package, status="running", stage="audit",
-            )
-            session.add(run)
-            session.flush()
-            run_id = run.id
+        run_id = create_run(package, "audit", trigger="cli")
 
         agent = build_audit_agent(settings)
 
@@ -1809,10 +1811,15 @@ def dedup_audit(
 
                             progress.update(task, advance=len(bug_batch))
 
-        # --- 2. Audit rejected pairs (find false negatives) ---
+        # --- 2. Audit rejected pairs (find false negatives) — scoped to this package ---
         with session_scope() as session:
+            pkg_bug_ids = select(Bug.id).where(Bug.package == package)
             rejected_verdicts = session.exec(
-                select(PairVerdict).where(PairVerdict.duplicate == False)  # noqa: E712
+                select(PairVerdict).where(
+                    PairVerdict.duplicate == False,  # noqa: E712
+                    PairVerdict.bug_a_id.in_(pkg_bug_ids),  # type: ignore[attr-defined]
+                    PairVerdict.bug_b_id.in_(pkg_bug_ids),  # type: ignore[attr-defined]
+                )
             ).all()
             # Extract IDs while still in session to avoid DetachedInstanceError
             rejected_pair_ids = [(v.bug_a_id, v.bug_b_id) for v in rejected_verdicts]
@@ -2079,11 +2086,16 @@ def classify(
         bool,
         typer.Option("--dry-run", help="Skip LLM calls; show clusters that would be classified"),
     ] = False,
+    force: Annotated[
+        bool,
+        typer.Option("--force", help="Reclassify even clusters whose content is unchanged"),
+    ] = False,
 ) -> None:
     """Categorize clusters and assign rank scores.
 
     Requires OPENROUTER_API_KEY. Writes category + rank_score to Cluster rows
-    and creates Categorization audit rows.
+    and creates Categorization audit rows. Clusters whose membership/content is
+    unchanged since the last classification are skipped unless --force.
     """
     from blinker.classify.pipeline import classify_and_rank
     from blinker.db import init_db, session_scope
@@ -2109,9 +2121,9 @@ def classify(
         console.print("[red]OPENROUTER_API_KEY is required for classification.[/red]")
         raise typer.Exit(code=2)
 
-    categorized, skipped = classify_and_rank(settings, package=package)
+    categorized, skipped = classify_and_rank(settings, package=package, force=force)
     console.print(
-        f"[green]Classified {categorized} clusters[/green] ({skipped} skipped due to errors)."
+        f"[green]Classified {categorized} clusters[/green] ({skipped} skipped/unchanged)."
     )
 
 
@@ -2352,6 +2364,225 @@ def init() -> None:
 
     init_db()
     console.print("[green]Schema initialized.[/green]")
+
+
+# ---------------------------------------------------------------------------
+# daemon + packages: scheduled, unattended pipeline runs
+# ---------------------------------------------------------------------------
+
+
+@app.command(rich_help_panel="Daemon")
+def daemon(
+    once: Annotated[
+        bool, typer.Option("--once", help="Run one scheduler tick and exit (debugging)")
+    ] = False,
+    tick_seconds: Annotated[
+        int | None, typer.Option("--tick", help="Seconds between scheduler ticks")
+    ] = None,
+) -> None:
+    """Run the blinker daemon: periodically fetch/embed/scan tracked packages.
+
+    Iterates enabled packages (see ``blinker packages``), running
+    fetch → embed on the fetch interval and scan (or full verify, classify,
+    actions when enabled per package) on the scan interval. Coordinates with
+    web/CLI runs via DB locks, so overlaps are skipped safely.
+    """
+    from blinker.daemon.scheduler import DaemonScheduler
+
+    settings = get_settings()
+    scheduler = DaemonScheduler(settings, tick_seconds=tick_seconds)
+    if once:
+        from blinker.db import init_db
+        from blinker.runs import reap_stale_runs
+
+        init_db()
+        reap_stale_runs()
+        scheduler.run_once()
+        return
+    console.print(
+        f"[green]blinker daemon starting[/green] (tick={scheduler.tick_seconds}s, "
+        f"Ctrl-C or SIGTERM to stop)"
+    )
+    scheduler.run_forever()
+
+
+packages_app = typer.Typer(
+    name="packages",
+    help="Manage tracked packages and their daemon schedules.",
+    no_args_is_help=True,
+)
+app.add_typer(packages_app, rich_help_panel="Daemon")
+
+
+def _get_tracked(session, name: str) -> "TrackedPackage":
+    from blinker.models.tracked_package import TrackedPackage
+    from sqlmodel import select
+
+    tracked = session.exec(
+        select(TrackedPackage).where(TrackedPackage.name == name)
+    ).first()
+    if tracked is None:
+        console.print(f"[red]Package '{name}' is not tracked.[/red] "
+                      "Add it with: blinker packages add")
+        raise typer.Exit(code=1)
+    return tracked
+
+
+@packages_app.command(name="add")
+def packages_add(
+    name: Annotated[str, typer.Argument(help="Ubuntu source package name")],
+    upstream_repo: Annotated[
+        str | None, typer.Option("--upstream-repo", "-r", help="GitHub 'owner/name'")
+    ] = None,
+    fetch_interval: Annotated[
+        int, typer.Option("--fetch-interval", help="Minutes between fetches")
+    ] = 60,
+    scan_interval: Annotated[
+        int, typer.Option("--scan-interval", help="Minutes between dedup scans")
+    ] = 360,
+    verify: Annotated[
+        bool, typer.Option("--verify", help="Also run LLM verify on the scan interval")
+    ] = False,
+    classify: Annotated[
+        bool, typer.Option("--classify", help="Also run classify after dedup")
+    ] = False,
+    actions: Annotated[
+        bool, typer.Option("--actions", help="Also generate actions after dedup")
+    ] = False,
+) -> None:
+    """Register a package for daemon scheduling (or update its schedule)."""
+    from blinker.db import init_db, session_scope
+    from blinker.models.tracked_package import (
+        TrackedPackage,
+        validate_package_name,
+        validate_upstream_repo,
+    )
+    from sqlmodel import select
+
+    init_db()
+    try:
+        name = validate_package_name(name)
+        repo = validate_upstream_repo(upstream_repo)
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=2) from None
+
+    with session_scope() as session:
+        tracked = session.exec(
+            select(TrackedPackage).where(TrackedPackage.name == name)
+        ).first()
+        created = tracked is None
+        if created:
+            tracked = TrackedPackage(name=name, upstream_repo=repo)
+            session.add(tracked)
+            console.print(f"[green]Tracking {name}[/green]")
+        else:
+            console.print(f"[yellow]{name} already tracked — updating schedule[/yellow]")
+        if repo:
+            tracked.upstream_repo = repo
+        tracked.fetch_interval_minutes = max(5, fetch_interval)
+        tracked.scan_interval_minutes = max(15, scan_interval)
+        tracked.verify_enabled = verify
+        tracked.classify_enabled = classify
+        tracked.actions_enabled = actions
+        tracked.enabled = True
+        tracked.updated_at = datetime.now(timezone.utc)
+        session.add(tracked)
+        session.flush()
+        fetch_iv, scan_iv = tracked.fetch_interval_minutes, tracked.scan_interval_minutes
+
+    console.print(
+        f"  fetch every {fetch_iv}m, "
+        f"scan every {scan_iv}m, "
+        f"verify={'on' if verify else 'off'}, classify={'on' if classify else 'off'}, "
+        f"actions={'on' if actions else 'off'}"
+    )
+
+
+@packages_app.command(name="list")
+def packages_list() -> None:
+    """List tracked packages and their schedules."""
+    from blinker.db import init_db, session_scope
+    from blinker.models.tracked_package import TrackedPackage
+    from sqlmodel import select
+
+    init_db()
+    with session_scope() as session:
+        rows = list(session.exec(select(TrackedPackage).order_by(TrackedPackage.name)))
+        for t in rows:
+            session.refresh(t)
+            session.expunge(t)
+
+    if not rows:
+        console.print("[dim]No tracked packages. Add one with: blinker packages add <name>[/dim]")
+        return
+
+    table = Table(title=f"Tracked packages ({len(rows)})")
+    table.add_column("name")
+    table.add_column("enabled")
+    table.add_column("upstream")
+    table.add_column("fetch", justify="right")
+    table.add_column("scan", justify="right")
+    table.add_column("LLM stages")
+    for t in rows:
+        llm = ", ".join(
+            s
+            for s, on in (
+                ("verify", t.verify_enabled),
+                ("classify", t.classify_enabled),
+                ("actions", t.actions_enabled),
+            )
+            if on
+        )
+        table.add_row(
+            t.name,
+            "[green]yes[/green]" if t.enabled else "[dim]no[/dim]",
+            t.upstream_repo or "—",
+            f"{t.fetch_interval_minutes}m",
+            f"{t.scan_interval_minutes}m",
+            llm or "[dim]off[/dim]",
+        )
+    console.print(table)
+
+
+@packages_app.command(name="remove")
+def packages_remove(name: Annotated[str, typer.Argument()]) -> None:
+    """Stop tracking a package (does not delete its bugs/clusters)."""
+    from blinker.db import init_db, session_scope
+
+    init_db()
+    with session_scope() as session:
+        tracked = _get_tracked(session, name)
+        session.delete(tracked)
+    console.print(f"[green]Removed {name} from tracking.[/green]")
+
+
+@packages_app.command(name="enable")
+def packages_enable(name: Annotated[str, typer.Argument()]) -> None:
+    """Enable daemon scheduling for a package."""
+    from blinker.db import init_db, session_scope
+
+    init_db()
+    with session_scope() as session:
+        tracked = _get_tracked(session, name)
+        tracked.enabled = True
+        tracked.updated_at = datetime.now(timezone.utc)
+        session.add(tracked)
+    console.print(f"[green]{name} enabled.[/green]")
+
+
+@packages_app.command(name="disable")
+def packages_disable(name: Annotated[str, typer.Argument()]) -> None:
+    """Disable daemon scheduling for a package (keeps data + schedule config)."""
+    from blinker.db import init_db, session_scope
+
+    init_db()
+    with session_scope() as session:
+        tracked = _get_tracked(session, name)
+        tracked.enabled = False
+        tracked.updated_at = datetime.now(timezone.utc)
+        session.add(tracked)
+    console.print(f"[yellow]{name} disabled.[/yellow]")
 
 
 def main() -> None:

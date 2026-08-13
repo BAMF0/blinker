@@ -354,6 +354,38 @@ def generate_actions(
                 progress.update(task, advance=1)
                 continue
 
+            # Cost gate: compute hashes from rule candidates *before* the LLM
+            # call. If every candidate's hash already matches a pending stored
+            # action, nothing changed — skip refinement entirely.
+            pkg = package or cv.package or ""
+            candidate_hashes: dict[ActionType, str] = {}
+            for c in candidates:
+                candidate_hashes[c.action_type] = _action_content_hash(
+                    cv, c.action_type,
+                    str(c.target_cluster_id) if c.target_cluster_id else None,
+                )
+            if agent is not None and not force:
+                with session_scope() as session:
+                    stored = list(
+                        session.exec(
+                            select(SuggestedAction).where(
+                                SuggestedAction.package == pkg,
+                                SuggestedAction.cluster_id == cv.cluster_id,
+                                SuggestedAction.status == ActionStatus.PENDING,
+                            )
+                        )
+                    )
+                stored_hashes = {a.action_type: a.content_hash for a in stored}
+                if stored_hashes and all(
+                    stored_hashes.get(t) == h for t, h in candidate_hashes.items()
+                ):
+                    current_hashes.update(
+                        {(cv.cluster_id, t): h for t, h in candidate_hashes.items()}
+                    )
+                    result.reused += len(candidate_hashes)
+                    progress.update(task, advance=1)
+                    continue
+
             if agent is not None:
                 try:
                     refined = refine_actions(agent, cv, candidates)
@@ -375,12 +407,12 @@ def generate_actions(
                     current_hashes[(r.cluster_id, r.action_type)] = ch
                     if force:
                         # Force: delete existing and re-insert.
-                        _delete_existing(session, package or cv.package or "", r)
-                        action = _create_action(r, package or cv.package or "", ch)
+                        _delete_existing(session, pkg, r)
+                        action = _create_action(r, pkg, ch)
                         session.add(action)
                         result.generated += 1
                     else:
-                        status = _upsert_action(session, r, package or cv.package or "", ch)
+                        status = _upsert_action(session, r, pkg, ch)
                         if status == "new":
                             result.generated += 1
                         elif status == "reused":
@@ -422,6 +454,9 @@ def _delete_existing(session, package: str, refined: RefinedAction) -> None:
         )
     for row in rows:
         session.delete(row)
+    # Flush deletes before the caller re-inserts replacement rows, or the
+    # unique constraint can trip on the not-yet-deleted row in the same flush.
+    session.flush()
 
 
 def _create_action(refined: RefinedAction, package: str, content_hash: str) -> SuggestedAction:

@@ -67,6 +67,8 @@ def _patch_engine(engine):
     return (
         patch("blinker.cli._import_session_scope", return_value=fake_scope),
         patch("blinker.cli._last_successful_fetch", return_value=None),
+        # blinker.runs (create/complete/heartbeat) opens its own sessions.
+        patch("blinker.runs.session_scope", fake_scope),
     )
 
 
@@ -75,8 +77,8 @@ def test_run_source_batches_upserts() -> None:
     raws = [_raw(i, datetime(2024, 6, 1, tzinfo=timezone.utc)) for i in range(1, 6)]
     source = FakeGitHubSource(raws)
 
-    scope_patch, since_patch = _patch_engine(engine)
-    with scope_patch, since_patch:
+    patches = _patch_engine(engine)
+    with patches[0], patches[1], patches[2]:
         _run_source(source, package="pkg", upstream_repo="o/r", since=None, upsert_batch_size=2)
 
     with Session(engine) as session:
@@ -102,8 +104,8 @@ def test_run_source_skips_unchanged_github_bugs() -> None:
 
     source = FakeGitHubSource([existing, _raw(2, datetime(2024, 6, 2, tzinfo=timezone.utc))])
 
-    scope_patch, since_patch = _patch_engine(engine)
-    with scope_patch, since_patch:
+    patches = _patch_engine(engine)
+    with patches[0], patches[1], patches[2]:
         _run_source(source, package="pkg", upstream_repo="o/r", since=None, upsert_batch_size=2)
 
     with Session(engine) as session:
@@ -128,7 +130,8 @@ def test_run_source_batches_respect_upsert_batch_size() -> None:
 
     scope_patch = patch("blinker.cli._import_session_scope", return_value=fake_scope)
     since_patch = patch("blinker.cli._last_successful_fetch", return_value=None)
-    with scope_patch, since_patch:
+    runs_patch = patch("blinker.runs.session_scope", fake_scope)
+    with scope_patch, since_patch, runs_patch:
         _run_source(source, package="pkg", upstream_repo="o/r", since=None, upsert_batch_size=2)
 
     # Multiple commits means the session was repeatedly used by the same scope.

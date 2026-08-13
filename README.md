@@ -140,21 +140,67 @@ Then open:
 - Cluster detail: `http://127.0.0.1:8000/packages/<package>/clusters/<cluster_id>`
 - Pipeline runs: `http://127.0.0.1:8000/packages/<package>/runs`
 - Quality metrics: `http://127.0.0.1:8000/packages/<package>/metrics`
+- System status: `http://127.0.0.1:8000/status`
 - API docs: `http://127.0.0.1:8000/docs`
 - Report JSON: `http://127.0.0.1:8000/api/packages/<package>/report`
 
 The dashboard supports the full CLI workflow from the browser:
 
 - **Fetch, embed, dedup, classify, actions** can all be triggered from the
-  pipeline control panel.
+  pipeline control panel (buttons are numbered in workflow order).
 - Dedup has four substages: **Scan** (CPU-only), **Verify** (LLM), **Full**
   (scan + verify), and **Audit** (adversarial evaluation).
 - Live progress is streamed via SSE (Server-Sent Events).
+- The **Schedule** panel on each dashboard configures the daemon (see below).
 - Bug/cluster/action tables support pagination, filtering, and search via HTMX.
 - Charts show bug distribution by source, status, category, and rank score.
 - Cluster detail pages include an interactive relationship graph (vis-network).
 - Suggested actions can be dismissed or marked as applied inline.
 - Add new packages directly from the web UI.
+- Triggering a stage while one is already running for that package returns
+  HTTP 409 — runs are mutually exclusive via DB-backed locks.
+
+## Daemon mode (periodic automation)
+
+`blinker daemon` runs a lightweight scheduler that keeps tracked packages
+fresh without manual CLI runs:
+
+```bash
+# Register a package (done automatically by `blinker fetch` and the web UI's
+# "Add Package"):
+uv run blinker packages add systemd -r systemd/systemd --fetch-interval 60 --scan-interval 360
+
+# Opt into the LLM-spending stages (off by default):
+uv run blinker packages add systemd --verify --classify --actions
+
+uv run blinker packages list       # show schedules
+uv run blinker packages disable systemd   # pause without deleting data
+
+# Run the scheduler (Ctrl-C or SIGTERM stops gracefully):
+uv run blinker daemon
+uv run blinker daemon --once       # single tick, for debugging
+```
+
+Per cycle, for each enabled package, the daemon runs:
+
+1. **fetch** (Launchpad + GitHub) on the fetch interval, then **embed** if
+   there are new/changed bugs.
+2. On the scan interval: **dedup scan** (CPU-only) — or the full **verify**
+   pipeline when `verify_enabled` is set — followed by **classify** and
+   **actions** when those are enabled per package.
+
+Key behaviors:
+
+- **Coordination**: daemon, web UI, and CLI runs take per-(package, stage)
+  locks in SQLite, so overlapping runs skip rather than corrupt each other.
+- **Cost control**: `classify` and `actions` skip clusters whose content
+  hasn't changed since the last run (no LLM calls for unchanged data).
+- **Observability**: every stage writes a `pipeline_runs` row (status,
+  counters, error, heartbeat) shown on the Runs page; runs whose heartbeat
+  stops are marked failed ("reaped") at startup.
+- **systemd** units for the daemon and the web UI ship in `deploy/`:
+  `blinker-daemon.service`, `blinker-web.service`. Set `LOG_FORMAT=json` for
+  structured journald logs (the units already do).
 
 ### Incremental sync
 
@@ -198,6 +244,10 @@ Inspect
 
 Serve
   serve     Run the FastAPI web dashboard.
+
+Daemon
+  daemon    Run the blinker daemon: periodically fetch/embed/scan tracked packages.
+  packages  Manage tracked packages and their daemon schedules.
 
 Setup
   init      Create the SQLite schema (idempotent).

@@ -1,0 +1,20 @@
+[Unit]
+Description=blinker web dashboard
+Documentation=https://github.com/bamf0/blinker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Adjust these to your install:
+WorkingDirectory=%h/Projects/Personal/code/blinker
+EnvironmentFile=-%h/Projects/Personal/code/blinker/.env
+ExecStart=%h/Projects/Personal/code/blinker/.venv/bin/blinker serve --host 127.0.0.1 --port 8000
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+Environment=LOG_FORMAT=json
+SyslogIdentifier=blinker-web
+
+[Install]
+WantedBy=default.target

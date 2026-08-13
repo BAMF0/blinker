@@ -2,9 +2,14 @@
 
 Runs the LLM categorize agent and the deterministic ranker over every cluster
 in SQLite, writes Categorization rows, and updates the Cluster table.
+
+Cost control: each cluster's classification is gated by a content hash of its
+membership (bug ids + content hashes). Unchanged clusters are skipped without
+an LLM call unless ``force=True`` — this makes scheduled re-runs affordable.
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 
 from sqlmodel import select
@@ -19,6 +24,15 @@ from blinker.models.cluster import Cluster
 from blinker.classify.taxonomy import CATEGORIES
 
 log = logging.getLogger(__name__)
+
+
+def cluster_content_hash(canonical: Bug, members: list[Bug]) -> str:
+    """Fingerprint of cluster membership + member content (for skip logic)."""
+    all_bugs = [canonical, *members]
+    member_ids = sorted(str(b.id) for b in all_bugs)
+    member_hashes = sorted(b.content_hash or "" for b in all_bugs)
+    raw = "|".join(member_ids) + ":" + "|".join(member_hashes)
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 
 def _load_cluster_ids(session, package: str | None) -> list[int]:
@@ -38,8 +52,16 @@ def _load_members(session, cluster: Cluster) -> tuple[Bug, list[Bug]]:
     return canonical, members
 
 
-def classify_and_rank(settings: Settings, package: str | None = None) -> tuple[int, int]:
+def classify_and_rank(
+    settings: Settings,
+    package: str | None = None,
+    *,
+    force: bool = False,
+) -> tuple[int, int]:
     """Categorize and rank every cluster (or those matching ``package``).
+
+    Clusters whose membership/content hash matches the last classification are
+    skipped without an LLM call (unless ``force=True``).
 
     Returns ``(categorized_count, skipped_count)``.
     """
@@ -77,6 +99,18 @@ def classify_and_rank(settings: Settings, package: str | None = None) -> tuple[i
                     progress.update(task, advance=1)
                     continue
 
+                # Cost gate: skip the LLM call when nothing changed.
+                content_hash = cluster_content_hash(canonical, members)
+                if not force and db_cluster.classification_hash == content_hash:
+                    # Rank is deterministic and cheap — keep it fresh anyway.
+                    score, basis = compute_rank(canonical, members)
+                    db_cluster.rank_score = score
+                    db_cluster.rank_basis = basis
+                    session.add(db_cluster)
+                    skipped += 1
+                    progress.update(task, advance=1)
+                    continue
+
                 try:
                     cat: CategoryResult = categorize_cluster(agent, db_cluster, canonical, members)
                 except Exception as exc:
@@ -102,6 +136,7 @@ def classify_and_rank(settings: Settings, package: str | None = None) -> tuple[i
                 db_cluster.subcategory = cat.subcategory
                 db_cluster.rank_score = score
                 db_cluster.rank_basis = basis
+                db_cluster.classification_hash = content_hash
                 session.add(db_cluster)
 
                 # Upsert categorization audit row.

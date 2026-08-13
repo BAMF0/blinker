@@ -36,16 +36,19 @@
           <p class="text-[10px] text-gray-500 uppercase tracking-wider mb-1.5">Ingest</p>
           <div class="flex flex-wrap gap-1.5">
             <button @click="showFetchModal = true"
+                    title="Fetch new/updated bugs from Launchpad + GitHub"
                     class="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded bg-[#252629] border border-[#343438] text-gray-300 hover:bg-[#2d2e32] hover:border-[#4a4d52] transition-colors">
               <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5m-13.5-9L12 3m0 0l4.5 4.5M12 3v13.5"/></svg>
-              Fetch
+              1. Fetch
             </button>
-            <button hx-post="/api/packages/{{ package }}/embed" hx-ext="sse" hx-sse="connect:/api/packages/{{ package }}/runs/0/stream"
-                    hx-target="#run-status" hx-swap="innerHTML"
+            <button hx-post="/api/packages/{{ package }}/embed" hx-ext="json-enc"
                     hx-vals='{"batch": 32, "force": false}'
+                    hx-swap="none"
+                    hx-on::response-error="window.dispatchEvent(new CustomEvent('blinker:toast', {detail: {type: 'error', msg: 'Embed failed to start'}}))"
+                    title="Embed new/changed bugs into Qdrant (required before dedup)"
                     class="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded bg-[#252629] border border-[#343438] text-gray-300 hover:bg-[#2d2e32] hover:border-[#4a4d52] transition-colors">
               <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M20.25 6.375c0 2.278-3.694 4.125-8.25 4.125S3.75 8.653 3.75 6.375m16.5 0c0-2.278-3.694-4.125-8.25-4.125S3.75 4.097 3.75 6.375m16.5 0v11.25c0 2.278-3.694 4.125-8.25 4.125s-8.25-1.847-8.25-4.125V6.375m16.5 0v3.75m-16.5-3.75v3.75m16.5 0v3.75C20.25 16.153 16.556 18 12 18s-8.25-1.847-8.25-4.125v-3.75"/></svg>
-              Embed
+              2. Embed
             </button>
           </div>
         </div>
@@ -54,31 +57,24 @@
         <div>
           <p class="text-[10px] text-gray-500 uppercase tracking-wider mb-1.5">Dedup</p>
           <div class="flex flex-wrap gap-1.5">
-            <button hx-post="/api/packages/{{ package }}/dedup"
+            <button hx-post="/api/packages/{{ package }}/dedup" hx-ext="json-enc"
                     hx-vals='{"stage": "scan", "scope": "all", "dry_run": false}'
-                    hx-ext="sse" hx-sse="connect:/api/packages/{{ package }}/runs/0/stream"
-                    hx-target="#run-status" hx-swap="innerHTML"
+                    hx-swap="none"
+                    title="CPU-only: candidate pairs + pre-filter. No LLM cost."
                     class="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded bg-[#252629] border border-[#343438] text-gray-300 hover:bg-[#2d2e32] hover:border-[#4a4d52] transition-colors">
               <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-5.197-5.197m0 0A7.5 7.5 0 105.196 5.196a7.5 7.5 0 0010.607 10.607z"/></svg>
-              Scan
+              3. Scan
             </button>
-            <button hx-post="/api/packages/{{ package }}/dedup"
-                    hx-vals='{"stage": "verify", "scope": "all"}'
-                    hx-ext="sse" hx-sse="connect:/api/packages/{{ package }}/runs/0/stream"
-                    hx-target="#run-status" hx-swap="innerHTML"
-                    class="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded bg-[#252629] border border-[#343438] text-gray-300 hover:bg-[#2d2e32] hover:border-[#4a4d52] transition-colors">
-              <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12.75L11.25 15 15 9.75m-3-7.036A11.959 11.959 0 013.598 6 11.99 11.99 0 003 9.749c0 5.592 3.824 10.29 9 11.623 5.176-1.332 9-6.03 9-11.622 0-1.31-.21-2.571-.598-3.751h-.152c-3.196 0-6.1-1.248-8.25-3.285z"/></svg>
-              Verify
-            </button>
-            <button hx-post="/api/packages/{{ package }}/dedup"
+            <button hx-post="/api/packages/{{ package }}/dedup" hx-ext="json-enc"
                     hx-vals='{"stage": "full", "scope": "all"}'
-                    hx-ext="sse" hx-sse="connect:/api/packages/{{ package }}/runs/0/stream"
-                    hx-target="#run-status" hx-swap="innerHTML"
+                    hx-swap="none"
+                    title="LLM verification + clustering (spends OpenRouter credit)"
                     class="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded bg-accent border border-accent-hover text-white hover:bg-accent-hover transition-colors">
               <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3.75 13.5l10.5-11.25L12 10.5h8.25L9.75 21.75 12 13.5H3.75z"/></svg>
-              Full
+              4. Verify
             </button>
             <button @click="showDedupModal = true"
+                    title="Adversarial audit of clusters + rejected pairs (LLM)"
                     class="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded bg-[#252629] border border-[#343438] text-gray-300 hover:bg-[#2d2e32] hover:border-[#4a4d52] transition-colors">
               <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"/></svg>
               Audit
@@ -90,15 +86,17 @@
         <div>
           <p class="text-[10px] text-gray-500 uppercase tracking-wider mb-1.5">Analysis</p>
           <div class="flex flex-wrap gap-1.5">
-            <button hx-post="/api/packages/{{ package }}/classify" hx-vals='{"dry_run": false}' hx-swap="none"
+            <button hx-post="/api/packages/{{ package }}/classify" hx-ext="json-enc" hx-vals='{"dry_run": false}' hx-swap="none"
+                    title="Categorize + rank clusters (LLM; unchanged clusters skipped)"
                     class="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded bg-[#252629] border border-[#343438] text-gray-300 hover:bg-[#2d2e32] hover:border-[#4a4d52] transition-colors">
               <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9.568 3H5.25A2.25 2.25 0 003 5.25v4.318c0 .597.237 1.17.659 1.591l9.581 9.581c.699.699 1.78.872 2.607.33a18.025 18.025 0 005.223-5.223c.542-.827.369-1.908-.33-2.607L11.16 3.66A2.25 2.25 0 009.568 3z"/><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 6h.007v.007H6V6z"/></svg>
-              Classify
+              5. Classify
             </button>
-            <button hx-post="/api/packages/{{ package }}/actions" hx-vals='{"dry_run": false, "force": false, "no_qdrant": false}' hx-swap="none"
+            <button hx-post="/api/packages/{{ package }}/actions" hx-ext="json-enc" hx-vals='{"dry_run": false, "force": false, "no_qdrant": false}' hx-swap="none"
+                    title="Generate suggested actions (LLM; unchanged clusters skipped)"
                     class="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded bg-[#252629] border border-[#343438] text-gray-300 hover:bg-[#2d2e32] hover:border-[#4a4d52] transition-colors">
               <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 18v-5.25m0 0a6.01 6.01 0 00-.5-1.5l1.1-1.1a2.25 2.25 0 011.59-.659h2.75a2.25 2.25 0 01-.4-.8 2.25 2.25 0 00-.4-.8l-1.1-1.1a6 6 0 00-1.5-.5m0 0a6.01 6.01 0 00-1.5.5m1.5-.5v5.25M9 6.75a3 3 0 116 0 3 3 0 01-6 0z"/></svg>
-              Actions
+              6. Actions
             </button>
           </div>
         </div>
@@ -108,20 +106,28 @@
     </div>
   </div>
 
+  <!-- Schedule panel (daemon automation) -->
+  <div hx-get="/packages/{{ package }}/schedule" hx-trigger="load" hx-swap="outerHTML">
+    <div class="bg-panel-dark dark:bg-panel-dark bg-panel-light border border-edge-dark dark:border-edge-dark border-edge-light rounded p-4 animate-pulse h-32"></div>
+  </div>
+
   <!-- Fetch modal -->
   <div x-show="showFetchModal" x-cloak @keydown.escape.window="showFetchModal = false"
        class="fixed inset-0 z-50 flex items-center justify-center bg-black/60" @click.self="showFetchModal = false">
     <div class="bg-panel-dark dark:bg-panel-dark bg-panel-light border border-edge-dark dark:border-edge-dark border-edge-light rounded-lg shadow-xl max-w-sm w-full mx-4 p-5">
       <h3 class="text-sm font-semibold text-gray-200 mb-4">Fetch Bugs</h3>
       <form @submit.prevent="showFetchModal = false"
-            hx-post="/api/packages/{{ package }}/fetch" hx-ext="sse"
-            hx-sse="connect:/api/packages/{{ package }}/runs/0/stream"
-            hx-target="#run-status" hx-swap="innerHTML">
+            hx-post="/api/packages/{{ package }}/fetch" hx-ext="json-enc"
+            hx-swap="none">
         <label class="block text-xs mb-3">Upstream repo (owner/name)
-          <input type="text" name="upstream_repo" class="w-full mt-1 px-2 py-1.5 text-sm rounded bg-[#0b0b0d] border border-edge-dark text-gray-200" placeholder="owner/name">
+          <input type="text" name="upstream_repo" class="w-full mt-1 px-2 py-1.5 text-sm rounded bg-[#0b0b0d] border border-edge-dark text-gray-200" placeholder="owner/name (blank = tracked default)">
         </label>
-        <label class="block text-xs mb-3">Limit
-          <input type="number" name="limit" value="100" class="w-full mt-1 px-2 py-1.5 text-sm rounded bg-[#0b0b0d] border border-edge-dark text-gray-200">
+        <label class="block text-xs mb-3">Limit (per source)
+          <input type="number" name="limit" value="100" min="1" class="w-full mt-1 px-2 py-1.5 text-sm rounded bg-[#0b0b0d] border border-edge-dark text-gray-200">
+        </label>
+        <label class="flex items-center gap-2 text-xs text-gray-300 mb-3">
+          <input type="checkbox" name="full" class="rounded border-edge-dark bg-[#0b0b0d] text-accent focus:ring-accent">
+          Full snapshot (ignore incremental cursor)
         </label>
         <button type="submit" class="w-full mt-2 px-3 py-1.5 text-sm rounded bg-accent text-white hover:bg-accent-hover">Start Fetch</button>
       </form>
@@ -134,16 +140,15 @@
     <div class="bg-panel-dark dark:bg-panel-dark bg-panel-light border border-edge-dark dark:border-edge-dark border-edge-light rounded-lg shadow-xl max-w-sm w-full mx-4 p-5">
       <h3 class="text-sm font-semibold text-gray-200 mb-4">Dedup Audit</h3>
       <form @submit.prevent="showDedupModal = false"
-            hx-post="/api/packages/{{ package }}/dedup" hx-ext="sse"
-            hx-sse="connect:/api/packages/{{ package }}/runs/0/stream"
-            hx-target="#run-status" hx-swap="innerHTML">
+            hx-post="/api/packages/{{ package }}/dedup" hx-ext="json-enc"
+            hx-swap="none">
         <input type="hidden" name="stage" value="audit">
         <input type="hidden" name="scope" value="all">
         <label class="block text-xs mb-3">Sample clusters
-          <input type="number" name="sample_clusters" value="50" class="w-full mt-1 px-2 py-1.5 text-sm rounded bg-[#0b0b0d] border border-edge-dark text-gray-200">
+          <input type="number" name="sample_clusters" value="50" min="1" max="500" class="w-full mt-1 px-2 py-1.5 text-sm rounded bg-[#0b0b0d] border border-edge-dark text-gray-200">
         </label>
         <label class="block text-xs mb-3 flex items-center gap-2">
-          <input type="checkbox" name="fix"> Auto-fix false positives
+          <input type="checkbox" name="fix" class="rounded border-edge-dark bg-[#0b0b0d] text-accent focus:ring-accent"> Auto-fix false positives
         </label>
         <button type="submit" class="w-full mt-2 px-3 py-1.5 text-sm rounded bg-accent text-white hover:bg-accent-hover">Start Audit</button>
       </form>
@@ -153,6 +158,23 @@
 
 <script>
 (function() {
+  // Connect SSE progress streaming once a run starts. The trigger endpoints
+  // return HX-Trigger: blinker:runStarted {streamUrl} — we build a fresh
+  // htmx-ext-sse element for it here.
+  if (!window.__blinkerRunStartedWired) {
+    window.__blinkerRunStartedWired = true;
+    document.body.addEventListener('blinker:runStarted', function(e) {
+      const container = document.getElementById('run-status');
+      if (!container || !e.detail || !e.detail.streamUrl) return;
+      container.innerHTML =
+        '<div hx-ext="sse" sse-connect="' + e.detail.streamUrl + '"' +
+        ' sse-swap="progress" sse-close="complete">' +
+        '<p class="text-[10px] text-gray-500">run #' + e.detail.runId + ' (' + e.detail.stage + ') started…</p>' +
+        '</div>';
+      htmx.process(container);
+    });
+  }
+
   fetch('/api/packages/{{ package }}/charts')
     .then(r => r.json())
     .then(data => {

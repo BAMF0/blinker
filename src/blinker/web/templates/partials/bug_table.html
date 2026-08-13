@@ -41,13 +41,13 @@
     <span class="text-gray-500">{{ total }} total</span>
     <div class="flex gap-1">
       {% if page > 1 %}
-      <button hx-get="/packages/{{ package }}/bugs/table?page={{ page - 1 }}&per_page={{ per_page }}{% if search %}&search={{ search }}{% endif %}{% if source %}&source={{ source }}{% endif %}{% if status %}&status={{ status }}{% endif %}"
+      <button hx-get="/packages/{{ package }}/bugs/table?page={{ page - 1 }}&per_page={{ per_page }}{% if search %}&search={{ search | urlencode }}{% endif %}{% if source %}&source={{ source | urlencode }}{% endif %}{% if status %}&status={{ status | urlencode }}{% endif %}"
               hx-target="#bug-table-wrapper" hx-swap="outerHTML"
               class="px-2 py-1 rounded border border-edge-dark text-gray-400 hover:bg-[#1e1f23]">Prev</button>
       {% endif %}
       <span class="px-2 py-1 text-gray-500">{{ page }} / {{ total_pages }}</span>
       {% if page < total_pages %}
-      <button hx-get="/packages/{{ package }}/bugs/table?page={{ page + 1 }}&per_page={{ per_page }}{% if search %}&search={{ search }}{% endif %}{% if source %}&source={{ source }}{% endif %}{% if status %}&status={{ status }}{% endif %}"
+      <button hx-get="/packages/{{ package }}/bugs/table?page={{ page + 1 }}&per_page={{ per_page }}{% if search %}&search={{ search | urlencode }}{% endif %}{% if source %}&source={{ source | urlencode }}{% endif %}{% if status %}&status={{ status | urlencode }}{% endif %}"
               hx-target="#bug-table-wrapper" hx-swap="outerHTML"
               class="px-2 py-1 rounded border border-edge-dark text-gray-400 hover:bg-[#1e1f23]">Next</button>
       {% endif %}

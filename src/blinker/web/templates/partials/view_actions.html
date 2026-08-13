@@ -3,7 +3,7 @@
   <div class="flex items-center justify-between gap-3 flex-wrap">
     <h2 class="text-sm font-semibold text-gray-200">Suggested Actions</h2>
     <div class="flex items-center gap-2">
-      <select hx-get="/packages/{{ package }}/actions/table" hx-trigger="change" hx-include="this"
+      <select name="status" hx-get="/packages/{{ package }}/actions/table" hx-trigger="change" hx-include="this"
               hx-target="#actions-table-wrapper" hx-swap="outerHTML"
               class="text-xs px-2 py-1.5 rounded bg-[#0b0b0d] border border-edge-dark text-gray-300">
         <option value="pending" selected>Pending</option>

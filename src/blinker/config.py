@@ -35,6 +35,10 @@ class Settings(BaseSettings):
     # App
     sqlite_path: Path = Path("./blinker.db")
     log_level: str = "INFO"
+    log_format: str = "plain"  # plain|json (use json under systemd/journald)
+
+    # Daemon
+    daemon_tick_seconds: int = Field(30, ge=5)
 
     # Dedup tunables
     dedup_confidence_threshold: float = Field(0.7, ge=0.0, le=1.0)

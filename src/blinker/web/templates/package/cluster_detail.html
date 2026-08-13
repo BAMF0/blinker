@@ -54,7 +54,7 @@
         </tr>
       </thead>
       <tbody class="divide-y divide-gray-200 dark:divide-gray-700">
-        {% for m in cluster.members|sort(attribute='membership_confidence', reverse=true) %}
+        {% for m in cluster.members %}
         <tr class="hover:bg-[#1e1f23]
           {% if m.id == cluster.canonical_bug_id %}bg-accent/10{% endif %}">
           <td class="px-3 py-2 text-sm">

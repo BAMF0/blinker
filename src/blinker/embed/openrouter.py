@@ -9,14 +9,9 @@ import logging
 import time
 
 import httpx
-from tenacity import (
-    retry,
-    retry_if_exception_type,
-    stop_after_attempt,
-    wait_exponential,
-)
 
 from blinker.embed.base import Vector
+from blinker.utils.http import http_retry
 
 log = logging.getLogger(__name__)
 
@@ -68,12 +63,7 @@ class OpenRouterEmbedder:
             )
         return self._client
 
-    @retry(
-        retry=retry_if_exception_type((httpx.HTTPError,)),
-        stop=stop_after_attempt(4),
-        wait=wait_exponential(multiplier=1, min=1, max=10),
-        reraise=True,
-    )
+    @http_retry(attempts=4)
     def _post_batch(self, texts: list[str]) -> list[Vector]:
         client = self._http()
         resp = client.post(
@@ -83,10 +73,9 @@ class OpenRouterEmbedder:
                 "input": texts,
             },
         )
-        if resp.status_code >= 400:
-            raise RuntimeError(
-                f"OpenRouter embeddings {resp.status_code}: {resp.text[:300]}"
-            )
+        # raise_for_status so 429/5xx are retried by http_retry (a plain
+        # RuntimeError would escape immediately).
+        resp.raise_for_status()
         data = resp.json()
         vectors = [item["embedding"] for item in data["data"]]
         if self._dim is None and vectors:
