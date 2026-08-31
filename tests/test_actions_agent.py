@@ -91,7 +91,7 @@ def test_rule_fallback_preserves_all_candidates():
     refined = _rule_fallback(_cluster(canonical, []), candidates)
     assert len(refined) == 2
     assert refined[0].action_type == ActionType.MARK_DUPLICATE
-    assert refined[0].confidence == 0.5
+    assert refined[0].confidence == 0.0
     assert refined[0].rationale == "missing link"
     assert refined[1].action_type == ActionType.PRIORITIZE
 

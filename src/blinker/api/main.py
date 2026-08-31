@@ -153,6 +153,7 @@ class ClassifyParams(BaseModel):
 
 class ActionsParams(BaseModel):
     dry_run: bool = False
+    no_llm: bool = False
     force: bool = False
     no_qdrant: bool = False
 
@@ -1993,7 +1994,8 @@ def trigger_actions(package: str, params: ActionsParams, response: Response) -> 
         try:
             result = generate_actions(
                 settings, package=package, dry_run=False,
-                force=params.force, qdrant_store=qdrant_store,
+                force=params.force, no_llm=params.no_llm,
+                qdrant_store=qdrant_store,
             )
         finally:
             if qdrant_store is not None:

@@ -226,16 +226,17 @@ uv run blinker fetch -p <package> -r owner/repo --full -n 200
 
 ## CLI commands
 
-Commands are grouped in `--help` by workflow:
+Commands are grouped in `--help` by workflow. The typical order is:
 
 ```text
-Workflow
-  fetch     Fetch bugs from configured sources and persist to SQLite.
-  embed     Embed bugs into Qdrant. Skips bugs already embedded unless --force.
-  dedup     Find duplicate candidates via k-NN (Qdrant) + blocking keys.
-            Subcommands: scan (CPU-only), verify (LLM), audit (adversarial).
-  classify  Categorize clusters and assign rank scores.
-  actions   Generate suggested actions for a package's clusters.
+Workflow  (run in this order)
+  1. fetch     Fetch bugs from configured sources and persist to SQLite.
+  2. embed     Embed bugs into Qdrant. Skips bugs already embedded unless --force.
+  3. dedup     Find duplicate candidates via k-NN (Qdrant) + blocking keys.
+               Subcommands: scan (CPU-only), verify (LLM), audit (adversarial).
+  4. classify  Categorize clusters and assign rank scores.
+  5. actions   Generate suggested actions for a package's clusters.
+  6. report    Print a summary report (counts by status/source/category).
 
 Inspect
   bugs      List bugs in the local DB.
@@ -252,6 +253,31 @@ Daemon
 Setup
   init      Create the SQLite schema (idempotent).
 ```
+
+`blinker --help` prints this order at the bottom of the help output.
+
+## Scores and what they mean
+
+blinker surfaces three distinct "score" columns. They measure different things
+and live in different ranges — here's what each one means:
+
+| Where you see it | Column | Range | What it means |
+|---|---|---|---|
+| `dedup --dry-run`, `dedup scan` candidate table | `score` | 0–1 | **Candidate similarity.** For k-NN pairs this is the cosine similarity between bug embeddings (Qdrant). For blocking-only pairs (no k-NN hit) it's the lexical Jaccard similarity of title/body tokens. `--min-score` is a universal floor on this value. |
+| `report`, dashboard cluster grid | `score` | 0–100 | **Rank score.** A deterministic heuristic combining severity, cluster size, recency, and the fraction of still-open bugs. Formula: `100 × max_severity × min(members, 5) × recency × (0.3 + 0.7 × open_ratio)`. Higher = more impactful. The `rank_basis` column breaks down the inputs. |
+| `clusters` member table, cluster detail page | `conf` | 0–1 | **Membership confidence.** The LLM verdict confidence that this bug is a duplicate of the cluster's canonical. Averaged across members as `avg_confidence` (used by the `split_cluster` action when it drops below `ACTIONS_SPLIT_MIN_CONFIDENCE`). |
+
+### Auto-accept / auto-reject thresholds (dedup)
+
+Candidate pairs never go straight to the LLM. Before verification:
+
+- **Auto-accept** (no LLM call): k-NN cosine or blocking lexical score ≥ `0.90`.
+- **Auto-reject** (no LLM call): score ≤ `0.70`.
+- **LLM verification**: scores in `(0.70, 0.90)`, after passing the TF-IDF
+  gate and optional ML classifier.
+- **ML classifier** (when ≥ `DEDUP_CLASSIFIER_MIN_SAMPLES` verdicts exist):
+  auto-accepts P > `DEDUP_CLASSIFIER_ACCEPT_THRESHOLD`, auto-rejects
+  P < `DEDUP_CLASSIFIER_REJECT_THRESHOLD`.
 
 ## Architecture
 

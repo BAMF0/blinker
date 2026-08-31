@@ -17,6 +17,18 @@ app = typer.Typer(
     help="Centralized bug status for Ubuntu packages.",
     no_args_is_help=True,
     add_completion=False,
+    rich_markup_mode="rich",
+    epilog=(
+        "[bold]Typical workflow order:[/bold]\n\n"
+        "  1. fetch     — pull bugs from Launchpad + GitHub\n\n"
+        "  2. embed     — vectorize bugs into Qdrant\n\n"
+        "  3. dedup     — find + verify duplicates, then cluster (scan / verify / audit)\n\n"
+        "  4. classify  — categorize + rank clusters\n\n"
+        "  5. actions   — generate suggested actions\n\n"
+        "  6. report    — print a summary, or 'serve' for the web dashboard\n\n"
+        "Run 'blinker daemon' to automate steps 1-5 on a schedule. "
+        "See 'blinker <command> --help' for per-command options."
+    ),
 )
 console = get_console()
 log = logging.getLogger("blinker")
@@ -246,10 +258,10 @@ def _fetch_source(
     Returns a counters dict: fetched/created/updated/changed/skipped_unchanged.
     """
     session_scope = _import_session_scope()
-    from blinker.models.bug import Bug
+    from blinker.models.bug import Bug, BugSource, BugStatus
     from blinker.runs import RunHeartbeat, complete_run, create_run
     from blinker.sources.normalize import upsert_bug
-    from sqlmodel import select
+    from sqlmodel import select, update
 
     source_name = source.source.value
     if run_id is None:
@@ -261,7 +273,7 @@ def _fetch_source(
             trigger=trigger,
         )
 
-    fetched = created = updated = changed = skipped_unchanged = 0
+    fetched = created = updated = changed = skipped_unchanged = reconciled_closed = 0
     try:
         from itertools import islice
 
@@ -346,7 +358,9 @@ def _fetch_source(
                 total=limit,
             )
             batch: list["RawBug"] = []
+            seen_open_ids: set[str] = set()
             for raw in raw_iter:
+                seen_open_ids.add(raw.source_id)
                 if _is_unchanged(raw):
                     skipped_unchanged += 1
                     continue
@@ -364,7 +378,55 @@ def _fetch_source(
                 )
             _drain_batch(batch)
 
-            # 2. For GitHub incremental runs, also fetch *closed* issues updated
+            # 2. For full GitHub fetches (no `since`), reconcile closures by
+            #    noting which tracked OPEN bugs were *not* in the complete open
+            #    set. This catches bugs that were closed between fetches without
+            #    needing to pull the entire closed backlog (which the incremental
+            #    path handles separately below).  Safe because a full open
+            #    fetch (since=None) yields every currently-open issue — any
+            #    tracked OPEN bug missing from that set must be closed.
+            if (
+                source_name == "github"
+                and effective_since is None
+                and limit is None
+                and upstream_repo
+                and known_bugs
+            ):
+                known_ids = set(known_bugs.keys())
+                stale_open = known_ids - seen_open_ids
+                if stale_open:
+                    with session_scope() as session:
+                        stmt = (
+                            update(Bug)
+                            .where(
+                                Bug.source == BugSource.GITHUB,
+                                Bug.upstream_repo == upstream_repo,
+                                Bug.status == BugStatus.OPEN,
+                                Bug.source_id.in_(stale_open),
+                            )
+                            .values(
+                                status=BugStatus.CLOSED,
+                                fetched_at=datetime.now(timezone.utc),
+                            )
+                        )
+                        result = session.exec(stmt)  # type: ignore[call-overload]
+                        n = result.rowcount  # type: ignore[attr-defined]
+                    reconciled_closed = n
+                    log.info(
+                        "reconciled %d closed GitHub issues for %s "
+                        "(stale OPEN bugs not in current open set)",
+                        reconciled_closed,
+                        upstream_repo,
+                    )
+                else:
+                    log.info(
+                        "GitHub open-set reconciliation for %s: 0 stale (all %d "
+                        "tracked open bugs still open)",
+                        upstream_repo,
+                        len(seen_open_ids),
+                    )
+
+            # 3. For GitHub incremental runs, also fetch *closed* issues updated
             # since the last fetch, but only upsert ones we already track. This
             # keeps statuses accurate without pulling the entire closed backlog.
             if source_name == "github" and effective_since is not None and upstream_repo:
@@ -416,12 +478,14 @@ def _fetch_source(
         "bugs_updated": updated,
         "bugs_changed": changed,
         "bugs_skipped_unchanged": skipped_unchanged,
+        "bugs_reconciled_closed": reconciled_closed,
     }
     complete_run(run_id, "completed", counters=counters)
 
     console.print(
         f"[green]{source_name}[/green]: fetched={fetched} new={created} "
         f"updated={updated} changed={changed} unchanged_skipped={skipped_unchanged}"
+        f" reconciled_closed={reconciled_closed}"
     )
     return counters
 
@@ -1380,6 +1444,10 @@ def dedup_callback(
     Pair verdicts are cached so interrupted runs can be resumed and unchanged
     pairs are not re-verified on subsequent runs.
 
+    The candidate table 'score' column (0-1) is cosine similarity for k-NN pairs
+    and lexical Jaccard for blocking-only pairs. See the README 'Scores and what
+    they mean' section for the full scoring breakdown.
+
     Use --dry-run to preview candidate pairs without calling the LLM or
     writing clusters. For CPU-only pre-filtering, use ``dedup scan``.
     """
@@ -2134,6 +2202,10 @@ def actions(
         bool,
         typer.Option("--dry-run", help="Run rules only; no LLM calls or persistence"),
     ] = False,
+    no_llm: Annotated[
+        bool,
+        typer.Option("--no-llm", help="Skip LLM refinement; persist rule-based actions directly"),
+    ] = False,
     force: Annotated[
         bool,
         typer.Option("--force", help="Regenerate all actions, ignoring cached content hashes"),
@@ -2147,11 +2219,12 @@ def actions(
 
     Analyzes clusters and bugs to produce actionable recommendations (mark
     duplicates, forward upstream, close stale, prioritize, request info,
-    split cluster, merge clusters). Uses rules + LLM refinement.
-
-    Requires OPENROUTER_API_KEY unless --dry-run is used.
+    split cluster, merge clusters). Uses rules + LLM refinement by default;
+    use --no-llm for rule-based actions only, or --dry-run to preview without
+    persisting.
     """
     from blinker.actions.pipeline import generate_actions
+    from blinker.actions.types import format_action_context
     from blinker.db import init_db
 
     init_db()
@@ -2166,21 +2239,26 @@ def actions(
         table.add_column("type", overflow="fold")
         table.add_column("priority")
         table.add_column("cluster", justify="right")
+        table.add_column("context", overflow="fold")
         table.add_column("rationale", overflow="fold")
         for a in result.candidates:
+            ctx = format_action_context(a.action_type, a.details)
             table.add_row(
                 a.action_type.value,
                 a.priority.value,
                 str(a.cluster_id or "—"),
+                ctx or "—",
                 a.rationale,
             )
         console.print(table)
         return
 
     if not settings.openrouter_api_key:
-        console.print("[red]OPENROUTER_API_KEY is required for action refinement.[/red]")
-        console.print("[dim]Use --dry-run for rule-only output without an API key.[/dim]")
-        raise typer.Exit(code=2)
+        console.print(
+            "[yellow]OPENROUTER_API_KEY not set — actions will use rule-based "
+            "detection only (no LLM refinement).[/yellow]"
+        )
+        console.print("[dim]Set OPENROUTER_API_KEY in .env for LLM-refined rationales.[/dim]")
 
     qdrant_store = None
     if not no_qdrant:
@@ -2197,6 +2275,7 @@ def actions(
     try:
         result = generate_actions(
             settings, package=package, dry_run=False, force=force,
+            no_llm=no_llm,
             qdrant_store=qdrant_store,
         )
     finally:
@@ -2214,7 +2293,12 @@ def report(
     package: Annotated[str, typer.Option("--package", "-p")],
     top_clusters: Annotated[int, typer.Option("--top-clusters", help="Top ranked clusters to show")] = 10,
 ) -> None:
-    """Print a summary report (counts by status/source/category)."""
+    """Print a summary report (counts by status/source/category).
+
+    The cluster table shows a 'score' column (0-100) — this is the rank score,
+    not the dedup candidate score. See the README 'Scores and what they mean'
+    section for details.
+    """
     from blinker.db import init_db, session_scope
     from blinker.models.bug import Bug
     from blinker.models.cluster import Cluster
@@ -2310,16 +2394,30 @@ def report(
             )
         )
     if action_rows:
+        import json
+
+        from blinker.actions.types import format_action_context
+
         atable = Table(title=f"Suggested actions  ({len(action_rows)} shown)")
         atable.add_column("id", justify="right")
         atable.add_column("type", overflow="fold")
         atable.add_column("priority")
         atable.add_column("cluster", justify="right")
+        atable.add_column("context", overflow="fold")
         atable.add_column("rationale", overflow="fold")
         for a in action_rows:
+            details = None
+            if a.details:
+                try:
+                    details = json.loads(a.details)
+                except Exception:
+                    pass
+            ctx = format_action_context(a.action_type, details)
             atable.add_row(
                 str(a.id), a.action_type.value, a.priority.value,
-                str(a.cluster_id or "—"), a.rationale,
+                str(a.cluster_id or "—"),
+                ctx or "—",
+                a.rationale,
             )
         console.print(atable)
 

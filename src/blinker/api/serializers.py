@@ -8,6 +8,8 @@ from __future__ import annotations
 from json import loads
 from typing import TYPE_CHECKING
 
+from blinker.actions.types import format_action_context
+
 if TYPE_CHECKING:
     from blinker.models.action import SuggestedAction
     from blinker.models.bug import Bug
@@ -109,6 +111,7 @@ def action_to_dict(a: SuggestedAction) -> dict[str, object]:
         "priority": a.priority.value,
         "confidence": a.confidence,
         "rationale": a.rationale,
+        "context": format_action_context(a.action_type, details),
         "details": details,
         "status": a.status.value,
         "content_hash": a.content_hash,

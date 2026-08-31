@@ -110,10 +110,12 @@ def _migrate_db() -> None:
         table_sql = row[0] if row and row[0] else ""
         constraint_pos = table_sql.find("uq_action_package_cluster_type")
         if constraint_pos != -1:
-            # The column list follows the constraint name; if bug_id is in it,
-            # the table already has the new constraint.
+            # Extract only the UNIQUE constraint portion (up to its closing
+            # paren + comma). Don't match bug_id from FOREIGN KEY clauses.
             after = table_sql[constraint_pos:]
-            if "bug_id" not in after:
+            end = after.index("),")
+            unique_text = after[:end + 1]
+            if "bug_id" not in unique_text:
                 cols = (
                     "id, package, cluster_id, target_cluster_id, bug_id, "
                     "action_type, priority, confidence, rationale, details, "

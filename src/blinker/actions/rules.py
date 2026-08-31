@@ -127,6 +127,13 @@ def detect_forward_upstream(
 
     # LP-only cluster with upstream_repo but no GitHub member.
     upstream = next((b.upstream_repo for b in lp_bugs if b.upstream_repo), None)
+    upstream_source = "bug" if upstream else None
+    if upstream is None:
+        # Fall back to the tracked package's upstream_repo (set from
+        # TrackedPackage config by the pipeline) so bugs fetched without -r
+        # still get a forward-upstream suggestion when the package is tracked.
+        upstream = cluster.tracked_upstream_repo
+        upstream_source = "tracked" if upstream else None
     if upstream:
         return ActionCandidate(
             action_type=ActionType.FORWARD_UPSTREAM,
@@ -138,6 +145,7 @@ def detect_forward_upstream(
             rule_priority=ActionPriority.LOW,
             details={
                 "upstream_repo": upstream,
+                "upstream_repo_source": upstream_source,
                 "launchpad_bug_ids": [b.id for b in lp_bugs],
             },
         )

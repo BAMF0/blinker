@@ -53,6 +53,7 @@ def _cluster(
     members: list[BugView] | None = None,
     rank_score: float = 50.0,
     avg_confidence: float = 0.9,
+    tracked_upstream_repo: str | None = None,
 ) -> ClusterView:
     if canonical is None:
         canonical = _bug(1, title="Canonical")
@@ -67,6 +68,7 @@ def _cluster(
         canonical=canonical,
         members=members or [],
         avg_confidence=avg_confidence,
+        tracked_upstream_repo=tracked_upstream_repo,
     )
 
 
@@ -133,6 +135,21 @@ def test_forward_upstream_lp_only_with_repo():
     result = detect_forward_upstream(cluster, _settings())
     assert result is not None
     assert result.details["upstream_repo"] == "owner/repo"
+    assert result.details["upstream_repo_source"] == "bug"
+
+
+def test_forward_upstream_falls_back_to_tracked_repo():
+    canonical = _bug(1, source="launchpad", source_id="100", title="LP bug",
+                     upstream_repo=None)
+    cluster = _cluster(
+        canonical=canonical, members=[],
+        tracked_upstream_repo="owner/repo",
+    )
+    result = detect_forward_upstream(cluster, _settings())
+    assert result is not None
+    assert result.action_type == ActionType.FORWARD_UPSTREAM
+    assert result.details["upstream_repo"] == "owner/repo"
+    assert result.details["upstream_repo_source"] == "tracked"
 
 
 def test_forward_upstream_skips_when_no_upstream():

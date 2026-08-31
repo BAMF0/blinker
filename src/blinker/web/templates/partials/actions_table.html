@@ -13,9 +13,20 @@
         {% if action.cluster_id %}
         <a href="/packages/{{ package }}/clusters/{{ action.cluster_id }}" class="text-[10px] text-accent hover:underline">cluster {{ action.cluster_id }}</a>
         {% endif %}
+        {% if action.bug_id and action.action_type == 'request_info' %}
+        <a href="/packages/{{ package }}/bugs/{{ action.bug_id }}" class="text-[10px] text-accent hover:underline">bug #{{ action.bug_id }}</a>
+        {% endif %}
+        {% if action.target_cluster_id and action.action_type == 'merge_clusters' %}
+        <a href="/packages/{{ package }}/clusters/{{ action.target_cluster_id }}" class="text-[10px] text-accent hover:underline">cluster {{ action.target_cluster_id }}</a>
+        {% endif %}
+        {% if action.confidence > 0 %}
         <span class="text-[10px] text-gray-600">{{ (action.confidence * 100)|round }}% confidence</span>
+        {% endif %}
       </div>
       <p class="text-xs text-gray-400">{{ action.rationale }}</p>
+      {% if action.context %}
+      <p class="text-[10px] text-gray-600 mt-0.5">{{ action.context }}</p>
+      {% endif %}
     </div>
     <div class="flex gap-1.5 flex-shrink-0">
       <button hx-patch="/api/packages/{{ package }}/actions/{{ action.id }}" hx-ext="json-enc"

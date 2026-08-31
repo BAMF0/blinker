@@ -312,11 +312,9 @@ class DaemonScheduler:
                 try:
                     if not self.settings.openrouter_api_key:
                         log.warning(
-                            "package %r has actions_enabled but OPENROUTER_API_KEY is not set; skipping",
-                            pkg.name,
+                            "package %r has actions_enabled but OPENROUTER_API_KEY "
+                            "is not set — using rule-based detection only", pkg.name
                         )
-                        complete_run(run_id, "completed", counters={"skipped_no_key": 1})
-                        return
                     try:
                         from blinker.embed.qdrant_client import QdrantStore
 

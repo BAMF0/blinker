@@ -87,7 +87,8 @@ def _bug_to_view(bug: Bug) -> BugView:
 
 
 def _load_cluster_view(
-    session, cluster_id: int, package: str | None
+    session, cluster_id: int, package: str | None,
+    tracked_upstream_repo: str | None = None,
 ) -> ClusterView | None:
     """Load a cluster and its members as a detached ClusterView."""
     cluster = session.get(Cluster, cluster_id)
@@ -128,6 +129,7 @@ def _load_cluster_view(
         canonical=_bug_to_view(canonical_bug),
         members=[_bug_to_view(m) for m in members],
         avg_confidence=avg_conf,
+        tracked_upstream_repo=tracked_upstream_repo,
     )
 
 
@@ -136,6 +138,25 @@ def _load_cluster_ids(session, package: str | None) -> list[int]:
     if package:
         stmt = stmt.where(Cluster.package == package)
     return [row for row in session.exec(stmt) if row is not None]
+
+
+def _load_tracked_upstream_repos(
+    session, package: str | None
+) -> dict[str, str | None]:
+    """Return a ``{package_name: upstream_repo}`` map for tracked packages.
+
+    Used so ``detect_forward_upstream`` can fall back to the tracked package's
+    configured upstream repo when individual bugs don't carry one.
+    """
+    from blinker.models.tracked_package import TrackedPackage
+
+    stmt = select(TrackedPackage)
+    if package:
+        stmt = stmt.where(TrackedPackage.name == package)
+    return {
+        tp.name: tp.upstream_repo
+        for tp in session.exec(stmt)
+    }
 
 
 # ---- Persistence ------------------------------------------------------------
@@ -241,6 +262,7 @@ def generate_actions(
     *,
     dry_run: bool = False,
     force: bool = False,
+    no_llm: bool = False,
     qdrant_store=None,
 ) -> ActionRunResult:
     """Generate suggested actions for all clusters in a package.
@@ -250,6 +272,7 @@ def generate_actions(
         package: Package to scope to. If None, all packages.
         dry_run: If True, run rules only (no LLM, no persistence).
         force: If True, regenerate all actions ignoring content-hash matches.
+        no_llm: If True, skip LLM refinement; persist rule-based actions directly.
         qdrant_store: Optional QdrantStore for cross-cluster merge detection.
 
     Returns:
@@ -260,9 +283,11 @@ def generate_actions(
 
     result = ActionRunResult()
 
-    # Phase 0: load cluster IDs.
+    # Phase 0: load cluster IDs + tracked upstream repo map (for the
+    # forward_upstream fallback when bugs don't carry their own upstream_repo).
     with session_scope() as session:
         cluster_ids = _load_cluster_ids(session, package)
+        tracked_repos = _load_tracked_upstream_repos(session, package)
 
     if not cluster_ids:
         log.info("no clusters found for package %r", package)
@@ -287,13 +312,22 @@ def generate_actions(
                 result.errors += 1
                 progress.update(task, advance=1)
                 continue
+            # Resolve the tracked package's upstream_repo as a fallback for
+            # detect_forward_upstream when bugs don't carry their own.
+            cv.tracked_upstream_repo = tracked_repos.get(cv.package)
             cluster_views[cluster_id] = cv
             candidates = run_per_cluster_rules(cv, settings)
             all_candidates.append((cv, candidates))
             progress.update(task, advance=1)
 
     # Phase 2: cross-cluster merge detection.
-    merge_candidates = _detect_merges(cluster_views, settings, qdrant_store)
+    try:
+        merge_candidates = _detect_merges(cluster_views, settings, qdrant_store)
+    except Exception as exc:
+        log.warning(
+            "merge detection failed (Qdrant unavailable?): %s — skipping", exc
+        )
+        merge_candidates = []
     if merge_candidates:
         # Attach merge candidates to a synthetic cluster view for agent input.
         # The agent processes per-cluster, so we attach merge candidates to
@@ -320,7 +354,7 @@ def generate_actions(
                     target_cluster_id=c.target_cluster_id,
                     bug_id=c.bug_id,
                     priority=c.rule_priority,
-                    confidence=0.5,
+                    confidence=0.0,
                     rationale=c.rule_reason,
                     details=c.details,
                 )
@@ -330,7 +364,7 @@ def generate_actions(
 
     # Phase 3: LLM refinement.
     agent = None
-    if settings.openrouter_api_key:
+    if not no_llm and settings.openrouter_api_key:
         try:
             agent = build_agent(settings)
         except Exception as exc:

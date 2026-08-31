@@ -68,7 +68,7 @@ def _seed(session: Session) -> tuple[int, int]:
         priority=ActionPriority.HIGH,
         confidence=0.9,
         rationale="Missing duplicate_of link",
-        details='{"missing": [101]}',
+        details='{"canonical_source_id": "1001", "missing_source_ids": ["101"], "missing_bug_ids": [101]}',
         status=ActionStatus.PENDING,
         content_hash="abc123",
     )
@@ -96,7 +96,8 @@ def test_list_actions(client: TestClient) -> None:
     assert data[0]["priority"] == "high"
     assert data[0]["status"] == "pending"
     assert data[0]["rationale"] == "Missing duplicate_of link"
-    assert data[0]["details"] == {"missing": [101]}
+    assert data[0]["details"] == {"canonical_source_id": "1001", "missing_source_ids": ["101"], "missing_bug_ids": [101]}
+    assert data[0]["context"] == "canonical #1001, 1 missing dup link"
 
 
 def test_list_actions_filter_by_status(client: TestClient) -> None:

@@ -236,7 +236,7 @@ def _rule_fallback(
             target_cluster_id=c.target_cluster_id,
             bug_id=c.bug_id,
             priority=c.rule_priority,
-            confidence=0.5,
+            confidence=0.0,
             rationale=c.rule_reason,
             details=c.details,
         )
